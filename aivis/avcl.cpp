@@ -1,0 +1,128 @@
+#include "avcl.h"
+
+#include <stdarg.h>
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+static SemaphoreHandle_t s_lock;  // one packet at a time (recursive: a LOG from inside a send)
+static uint16_t s_seq;
+static uint32_t s_crc[256];
+
+uint32_t avclCrc32(uint32_t crc, const void *data, size_t n) {
+  const uint8_t *p = (const uint8_t *)data;
+  crc = ~crc;
+  while (n--) crc = s_crc[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+  return ~crc;
+}
+
+static void out(const void *data, size_t n) {
+  // USB now; stage 2 adds the TCP channel here (every packet to every connected host)
+  Serial.write((const uint8_t *)data, n);
+}
+
+void avclSend(AvclType type, const void *a, size_t na, const void *b, size_t nb, const void *c, size_t nc) {
+  uint32_t crc = avclCrc32(0, a, na);
+  if (nb) crc = avclCrc32(crc, b, nb);
+  if (nc) crc = avclCrc32(crc, c, nc);
+  uint32_t len = na + nb + nc;
+  xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+  uint16_t seq = ++s_seq;
+  uint8_t h[16] = {'A', 'V', 'C', 'L', (uint8_t)type, 0, (uint8_t)seq, (uint8_t)(seq >> 8),
+                   (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16), (uint8_t)(len >> 24),
+                   (uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
+  out(h, sizeof h);
+  if (na) out(a, na);
+  if (nb) out(b, nb);
+  if (nc) out(c, nc);
+  xSemaphoreGiveRecursive(s_lock);
+}
+
+void avclSendJson(AvclType type, const String &json) { avclSend(type, json.c_str(), json.length()); }
+
+void avclSendFrame(AvclType type, const String &metaJson, const uint8_t *image, size_t n) {
+  uint8_t ml[2] = {(uint8_t)metaJson.length(), (uint8_t)(metaJson.length() >> 8)};
+  avclSend(type, ml, 2, metaJson.c_str(), metaJson.length(), image, n);
+}
+
+static void logLine(const char *s, size_t n) {
+  while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+  if (n) avclSend(AVCL_LOG, s, n);
+}
+
+void avclLog(const char *fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (n > 0) logLine(buf, n < (int)sizeof buf ? n : sizeof buf - 1);
+}
+
+// ESP-IDF / Arduino-core logs as LOG packets: plain text in the middle of a binary FRAME would break it
+static int logHook(const char *fmt, va_list ap) {
+  char buf[256];
+  int n = vsnprintf(buf, sizeof buf, fmt, ap);
+  if (n > 0) logLine(buf, n < (int)sizeof buf ? n : sizeof buf - 1);
+  return n;
+}
+
+void avclReply(const String &cmd, bool ok, const String &msg, const String &id) {
+  String j = "{\"cmd\":\"" + jsonEscape(cmd) + "\",\"ok\":" + (ok ? "true" : "false") + ",\"msg\":\"" + jsonEscape(msg) +
+             "\"";
+  if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
+  j += "}";
+  avclSendJson(AVCL_REPLY, j);
+}
+
+bool avclReadLine(String &line) {
+  static String buf;
+  while (Serial.available()) {
+    char ch = (char)Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      if (buf.length()) {
+        line = buf;
+        buf = "";
+        return true;
+      }
+    } else if (buf.length() < 1024) {
+      buf += ch;
+    }
+  }
+  return false;
+}
+
+String jsonEscape(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') {
+      o += '\\';
+      o += c;
+    } else if ((uint8_t)c < 0x20) {
+      char b[8];
+      snprintf(b, sizeof b, "\\u%04x", c);
+      o += b;
+    } else {
+      o += c;
+    }
+  }
+  return o;
+}
+
+void avclBegin() {
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    s_crc[i] = c;
+  }
+  s_lock = xSemaphoreCreateRecursiveMutex();
+  Serial.setTxBufferSize(16384);  // a 300 KB JPEG goes out in pieces; bigger buffer, fewer stalls
+  Serial.begin(115200);           // USB-Serial-JTAG: the speed setting does not matter
+  // A host that reads slowly must still get whole packets (a cut JPEG fails its CRC); with nobody reading, a
+  // write gives up after 100 ms instead of blocking. Frames are only sent when a host asked (credit / snap).
+  Serial.setTxTimeoutMs(100);
+  esp_log_set_vprintf(logHook);
+}

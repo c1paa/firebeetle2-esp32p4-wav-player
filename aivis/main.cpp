@@ -1,0 +1,167 @@
+// AIVIS glasses firmware for FireBeetle 2 ESP32-P4 (Arduino / PlatformIO), stage 1: the camera.
+// The board takes pictures (own exposure and focus, hardware JPEG) and talks to the host in the AVCL protocol of
+// the AIVIS project, so the host side (Camera Lab: preview, reading, speech) works with it unchanged.
+// Stage 2 adds Wi-Fi (the same packets over TCP), stage 3 the speaker (speech from the host) and the button.
+//   build / flash:  pio run -e aivis -t upload        docs: docs/aivis.md
+#include <Arduino.h>
+
+#include "avcl.h"
+#include "camera.h"
+#include "esp_chip_info.h"
+#include "esp_mac.h"
+
+static const char *FW = "aivis-arduino-p4 0.1.0";
+static bool s_stream = false;  // preview allowed by the host ("stream on")
+static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
+static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
+static uint32_t s_previewN = 0;
+
+static String infoJson() {
+  esp_chip_info_t chip;
+  esp_chip_info(&chip);
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BASE);
+  char macs[18], rev[8];
+  snprintf(macs, sizeof macs, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(rev, sizeof rev, "v%d.%d", chip.revision / 100, chip.revision % 100);
+  String controls = camControlsJson();
+  controls = String("[{\"name\":\"ae\",\"group\":\"Экспозиция\",\"label\":\"Экспозиция: auto — по бумаге в центре\","
+                    "\"type\":\"enum\",\"options\":[\"auto\",\"manual\"],\"value\":\"") +
+             (s_aeAuto ? "auto" : "manual") + "\"}," + controls.substring(1);
+  String feats = camReady() ? "\"snap\",\"burst\",\"focus_scan\"" : "";
+  return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
+         "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
+         "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
+         ",\"flash_mb\":" + (ESP.getFlashChipSize() >> 20) + ",\"psram_mb\":" + (ESP.getPsramSize() >> 20) +
+         ",\"mac\":\"" + macs + "\"}," + "\"link\":{\"type\":\"usb-serial-jtag\",\"note\":\"Arduino / PlatformIO\"}," +
+         "\"sensor\":" + camSensorJson() + ",\"controls\":" + controls + ",\"presets\":[],\"features\":[" + feats + "]}";
+}
+
+static String stateJson() {
+  String s = camStateJson();
+  return String("{\"ae\":\"") + (s_aeAuto ? "auto" : "manual") + "\"," + s.substring(1);
+}
+
+static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
+  AfResult af = camLastFocus();
+  return String("{\"kind\":\"") + kind + "\",\"fmt\":\"jpeg\",\"w\":" + camWidth() + ",\"h\":" + camHeight() +
+         ",\"n\":" + n + ",\"q\":" + q + ",\"exp_us\":" + camExposureUs() + ",\"gain\":" + String(camGain(), 2) +
+         ",\"ae\":\"" + (s_aeAuto ? "zone" : "manual") + "\",\"focus\":" + camFocus() + ",\"af_sharp\":" +
+         String(af.sharp, 1) + ",\"af_ms\":" + af.ms + ",\"zone_p90\":" + (int)camZoneP90() +
+         ",\"tof_mm\":-1,\"gyro_dps\":-1,\"still\":\"off\",\"still_ms\":-1,\"jpeg_ms\":" + jpegMs + "}";
+}
+
+// exposure first (focus contrast needs a picture that is not black or white), then focus, then N stills
+static void snap(int count, const String &id) {
+  if (!camReady()) {
+    avclReply("snap", false, "камера не готова: " + camError(), id);
+    return;
+  }
+  count = constrain(count, 1, 5);
+  if (s_aeAuto)
+    for (int i = 0; i < 8; i++) {
+      camGrab();
+      if (camAutoExposureStep()) break;
+      camDrop(2);
+    }
+  camFocusScan();
+  int q = camJpegQuality();
+  for (int i = 0; i < count; i++) {
+    camGrab();
+    const uint8_t *jpg;
+    size_t n;
+    uint32_t ms;
+    if (!camJpeg(q, &jpg, &n, &ms)) {
+      avclReply("snap", false, "JPEG не получился", id);
+      return;
+    }
+    avclSendFrame(AVCL_FRAME, frameMeta("snap", i + 1, q, ms), jpg, n);
+  }
+  avclReply("snap", true, String(count) + " кадр(ов)", id);
+}
+
+static void preview() {
+  if (!s_stream || s_credits <= 0 || !camReady() || !camGrab()) return;
+  if (s_aeAuto && (s_previewN++ % 3) == 0) camAutoExposureStep();
+  const uint8_t *jpg;
+  size_t n;
+  uint32_t ms;
+  if (camJpeg(45, &jpg, &n, &ms)) {
+    avclSendFrame(AVCL_FRAME, frameMeta("preview", 1, 45, ms), jpg, n);
+    s_credits--;
+  }
+}
+
+static void command(String line) {
+  String id;
+  line.trim();
+  if (line.startsWith("#")) {
+    int sp = line.indexOf(' ');
+    id = line.substring(1, sp < 0 ? line.length() : sp);
+    line = sp < 0 ? "" : line.substring(sp + 1);
+  }
+  int sp = line.indexOf(' ');
+  String cmd = sp < 0 ? line : line.substring(0, sp), args = sp < 0 ? "" : line.substring(sp + 1);
+  args.trim();
+  if (cmd == "hello" || cmd == "?") {
+    avclSendJson(AVCL_INFO, infoJson());
+  } else if (cmd == "state") {
+    avclSendJson(AVCL_STATE, stateJson());
+  } else if (cmd == "stream") {
+    s_stream = args != "off";
+    if (!s_stream) s_credits = 0;
+    avclReply(cmd, true, s_stream ? "on" : "off", id);
+  } else if (cmd == "credit") {
+    s_credits = constrain(s_credits + args.toInt(), 0, 8);
+  } else if (cmd == "snap") {
+    snap(args.length() ? args.toInt() : 1, id);
+  } else if (cmd == "focus_scan") {
+    if (!camReady()) return avclReply(cmd, false, camError(), id);
+    camGrab();
+    AfResult r = camFocusScan();
+    avclReply(cmd, true, String("линза ") + r.pos + ", резкость " + String(r.sharp, 1) + ", поиск " + r.kind + ", " +
+                             r.points + " точек, " + r.ms + " мс", id);
+  } else if (cmd == "set") {
+    int s2 = args.indexOf(' ');
+    String name = s2 < 0 ? args : args.substring(0, s2), value = s2 < 0 ? "" : args.substring(s2 + 1);
+    value.trim();
+    String msg;
+    bool ok;
+    if (name == "ae") {
+      s_aeAuto = value != "manual";
+      ok = true;
+      msg = String("ae = ") + (s_aeAuto ? "auto" : "manual");
+    } else {
+      if (name == "exposure_us" || name == "gain") s_aeAuto = false;  // a hand-set exposure is not overridden
+      ok = camSetControl(name, value, msg);
+    }
+    avclReply(cmd, ok, msg, id);
+    avclSendJson(AVCL_STATE, stateJson());
+  } else if (cmd == "ping") {
+    String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
+               ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"off\"";
+    if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
+    avclSendJson(AVCL_REPLY, j + "}");
+  } else if (cmd == "reboot") {
+    avclReply(cmd, true, "перезагружаюсь", id);
+    delay(100);
+    ESP.restart();
+  } else {
+    avclReply(cmd, false, "неизвестная команда: " + cmd, id);
+  }
+}
+
+void setup() {
+  avclBegin();
+  delay(300);
+  avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
+  if (!camBegin()) avclLog("камера не запустилась: %s", camError().c_str());
+  avclSendJson(AVCL_INFO, infoJson());
+}
+
+void loop() {
+  String line;
+  while (avclReadLine(line)) command(line);
+  preview();
+  if (!s_stream || s_credits <= 0) delay(5);
+}
