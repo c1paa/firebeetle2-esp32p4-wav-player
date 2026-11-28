@@ -1,0 +1,2 @@
+CompileFlags:
+  Remove: [-march=*, -mabi=*, -fstrict-volatile-bitfields, -fno-tree-switch-conversion, -mlongcalls, -fno-shrink-wrap]

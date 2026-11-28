@@ -1,0 +1,16 @@
+# PlatformIO / editor
+.pio
+.cache
+.vscode/.browse*
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+compile_commands.json
+.DS_Store
+
+# Личные аудио/видео файлы не публикуются.
+# В data/ хранится только тестовый звук.
+*.wav
+*.mp3
+*.mp4
+audio_src/
+!data/test.wav
