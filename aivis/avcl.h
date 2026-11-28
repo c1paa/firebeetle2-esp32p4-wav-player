@@ -1,7 +1,7 @@
 // AVCL: the AIVIS board <-> host protocol (the same as the ESP-IDF firmware, aivis-capturesys docs/protocol.md).
 // Board -> host: binary packets "AVCL" + type + flags + seq + length + crc32 + payload.
 // Host -> board: one text command per line, optionally "#<id> " in front (the id comes back in the REPLY).
-// Transport now: USB (Serial = the board's USB-Serial-JTAG). Wi-Fi (TCP) is added in stage 2.
+// Transport: USB (Serial = the board's USB-Serial-JTAG) and TCP over Wi-Fi (net.cpp); every packet goes to both.
 #pragma once
 #include <Arduino.h>
 
@@ -28,4 +28,10 @@ bool avclReadLine(String &line);                    // one command line from the
 // a handler called by the reading task for every line before it is queued; true = handled (not queued)
 typedef bool (*AvclFastHandler)(const String &line);
 void avclSetFastHandler(AvclFastHandler h);
+
+// TCP channel (net.cpp): packets also go to this socket; bytes read from it are fed as command lines
+void avclAttachSocket(int fd);        // packets go there from now on (the caller owns and closes the socket)
+void avclDetachSocket(int fd);        // no more packets there (shut down)
+bool avclSocketUp(int fd);            // false after a failed send shut it down
+void avclFeedRemote(const uint8_t *data, size_t n);
 String jsonEscape(const String &s);

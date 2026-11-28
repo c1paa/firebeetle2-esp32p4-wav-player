@@ -27,5 +27,6 @@ void audioSetVolume(int percent); // saved in Preferences
 int audioVolume();
 bool audioPlay(const void *pcm, size_t bytes, uint32_t waitMs = 1000);
 void audioStop();
+void audioTone(int hz, int ms);  // queued after what is playing
 // "pcm" / "pcm_stop" / "tone": true if `cmd` was one of them; err is set on failure, msg gets a reply text
 bool audioCommand(const String &cmd, const char *args, String &err, String &msg);

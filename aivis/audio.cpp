@@ -164,6 +164,10 @@ static void queueTone(int hz, int ms) {
   }
 }
 
+void audioTone(int hz, int ms) {
+  if (s_ready) queueTone(hz, ms);
+}
+
 bool audioCommand(const String &cmd, const char *args, String &err, String &msg) {
   if (cmd != "tone" && cmd != "pcm" && cmd != "pcm_stop") return false;
   if (!s_ready) {

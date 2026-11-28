@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "lwip/sockets.h"
 
 static SemaphoreHandle_t s_lock;  // one packet at a time (recursive: a LOG from inside a send)
 static uint16_t s_seq;
@@ -19,10 +20,48 @@ uint32_t avclCrc32(uint32_t crc, const void *data, size_t n) {
   return ~crc;
 }
 
-static void out(const void *data, size_t n) {
-  // USB now; stage 2 adds the TCP channel here (every packet to every connected host)
-  Serial.write((const uint8_t *)data, n);
+// TCP to the phone / Camera Lab, -1 = none. The socket belongs to the network task (net.cpp), which also closes it:
+// here it is only shut down (that wakes the task's recv), never closed under its feet.
+static int s_sock = -1;
+
+static void dropSock() {
+  if (s_sock >= 0) {
+    shutdown(s_sock, SHUT_RDWR);
+    s_sock = -1;
+  }
 }
+
+// Every packet goes to every channel: USB (when a host is plugged in) and TCP (when connected), as in the ESP-IDF
+// firmware (camlab_link.c). Called with s_lock held.
+static void out(const void *data, size_t n) {
+  Serial.write((const uint8_t *)data, n);
+  if (s_sock < 0) return;
+  const uint8_t *p = (const uint8_t *)data;
+  while (n) {
+    int k = send(s_sock, p, n, 0);
+    if (k <= 0) {  // a send timeout (3 s, net.cpp) or a broken link: drop it, net.cpp connects again
+      dropSock();
+      return;
+    }
+    p += k;
+    n -= k;
+  }
+}
+
+void avclAttachSocket(int fd) {
+  xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+  dropSock();
+  s_sock = fd;
+  xSemaphoreGiveRecursive(s_lock);
+}
+
+void avclDetachSocket(int fd) {
+  xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+  if (s_sock == fd) dropSock();
+  xSemaphoreGiveRecursive(s_lock);
+}
+
+bool avclSocketUp(int fd) { return fd >= 0 && s_sock == fd; }
 
 void avclSend(AvclType type, const void *a, size_t na, const void *b, size_t nb, const void *c, size_t nc) {
   uint32_t crc = avclCrc32(0, a, na);
@@ -156,6 +195,11 @@ static void rxTask(void *) {
     }
     if (!got) vTaskDelay(pdMS_TO_TICKS(2));  // while data comes, read on without a pause
   }
+}
+
+void avclFeedRemote(const uint8_t *data, size_t n) {
+  static String buf;  // only the network task calls this
+  for (size_t i = 0; i < n; i++) feed(buf, (char)data[i]);
 }
 
 bool avclReadLine(String &line) {

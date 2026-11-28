@@ -2,23 +2,26 @@
 // (stage 3: the host synthesises speech, the board plays it).
 // The board takes pictures (own exposure and focus, hardware JPEG) and talks to the host in the AVCL protocol of
 // the AIVIS project, so the host side (Camera Lab: preview, reading, speech) works with it unchanged.
-// Stage 2 adds Wi-Fi (the same packets over TCP); the button comes with stage 3.
+// Buttons: a press goes to the host as EVENT (short = read, long = repeat). Wi-Fi: the same packets over TCP (net.h).
 //   build / flash:  pio run -e aivis -t upload        docs: docs/aivis.md
 #include <Arduino.h>
 
 #include "audio.h"
 #include "avcl.h"
+#include "button.h"
 #include "camera.h"
+#include "net.h"
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 
-static const char *FW = "aivis-arduino-p4 0.2.0";
+static const char *FW = "aivis-arduino-p4 0.4.0";
 static bool s_stream = false;  // preview allowed by the host ("stream on")
 static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
 static uint32_t s_previewN = 0;
 static volatile bool s_camDone = false;  // the camera task finished (successfully or not)
+static volatile bool s_hostSeen = false; // a host said hello (somebody gets button presses)
 
 static String infoJson() {
   esp_chip_info_t chip;
@@ -38,11 +41,12 @@ static String infoJson() {
   // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
   String feats = camReady() ? "\"snap\",\"burst\",\"focus_scan\"" : "";
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
+  feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
          ",\"flash_mb\":" + (ESP.getFlashChipSize() >> 20) + ",\"psram_mb\":" + (ESP.getPsramSize() >> 20) +
-         ",\"mac\":\"" + macs + "\"}," + "\"link\":{\"type\":\"usb-serial-jtag\",\"note\":\"Arduino / PlatformIO\"}," +
+         ",\"mac\":\"" + macs + "\"}," + "\"link\":{\"type\":\"usb-serial-jtag+tcp\",\"note\":\"Arduino / PlatformIO\"},\"net\":" + netStateJson() + "," +
          "\"sensor\":" + camSensorJson() + ",\"controls\":" + controls + ",\"presets\":[],\"features\":[" + feats + "]}";
 }
 
@@ -119,6 +123,7 @@ static void command(String line) {
   String cmd = sp < 0 ? line : line.substring(0, sp), args = sp < 0 ? "" : line.substring(sp + 1);
   args.trim();
   if (cmd == "hello" || cmd == "?") {
+    s_hostSeen = true;
     avclSendJson(AVCL_INFO, infoJson());
   } else if (cmd == "state") {
     avclSendJson(AVCL_STATE, stateJson());
@@ -162,9 +167,14 @@ static void command(String line) {
     avclReply(cmd, !err.length(), err.length() ? err : msg, id);
   } else if (cmd == "ping") {
     String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
-               ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"off\"";
+               ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"" + netState() + "\"";
     if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
     avclSendJson(AVCL_REPLY, j + "}");
+  } else if (cmd == "wifi" || cmd == "phone") {
+    String msg;
+    bool ok;
+    netCommand(cmd, args, msg, ok);
+    avclReply(cmd, ok, msg, id);
   } else if (cmd == "reboot") {
     avclReply(cmd, true, "перезагружаюсь", id);
     delay(100);
@@ -180,6 +190,9 @@ static void cameraTask(void *) {
   if (!camBegin()) avclLog("камера не запустилась: %s", camError().c_str());
   s_camDone = true;
   avclSendJson(AVCL_INFO, infoJson());  // the host learns the camera's state and features
+  // Wi-Fi after the camera: during the camera start all free PSRAM is held (camera.cpp), and the Wi-Fi driver
+  // allocating at that moment would take internal RAM the camera needs
+  netBegin([]() { avclSendJson(AVCL_INFO, infoJson()); });
   vTaskDelete(nullptr);
 }
 
@@ -210,6 +223,7 @@ void setup() {
   avclBegin();
   audioBegin();
   avclSetFastHandler(fastLine);
+  buttonBegin([]() -> bool { return s_hostSeen && s_camDone; });
   esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
   delay(300);
   avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
