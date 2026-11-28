@@ -57,6 +57,8 @@ void netActivity() {
 }
 
 bool netDozing() { return s_dozing; }
+
+int netRssi() { return WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : 0; }
 bool netPowerSave() { return s_psAllowed; }
 
 void netSetPowerSave(bool on) {

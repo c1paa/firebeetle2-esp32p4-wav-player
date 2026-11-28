@@ -261,7 +261,7 @@ static void command(String line, uint8_t ch) {
     // memory too: a slow leak over hours shows here before it reboots the board (failure review 29.11)
     String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
                ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"" + netState() +
-               "\",\"ps\":\"" + (netDozing() ? "doze" : "awake") + "\"" +
+               "\",\"ps\":\"" + (netDozing() ? "doze" : "awake") + "\",\"rssi\":" + netRssi() +
                ",\"heap_int\":" + heap_caps_get_free_size(MALLOC_CAP_INTERNAL) +
                ",\"heap_int_min\":" + heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) +
                ",\"psram_free\":" + heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
