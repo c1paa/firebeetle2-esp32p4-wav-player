@@ -14,6 +14,7 @@
 
 - [Звук: подключение, файлы, команды](docs/audio.md)
 - [Wi-Fi: как это устроено, тест, подключение к сети](docs/wifi.md)
+- [Камера: Raspberry Pi Camera Module 3 (IMX708) через CSI](docs/camera.md)
 - [Плата](#плата)
 
 ## Быстрый старт
@@ -42,6 +43,7 @@ pio device monitor
 |---|---|
 | `src/main.cpp` | прошивка плеера |
 | `examples/wifi_scan/wifi_scan.cpp` | тест Wi-Fi (отдельное окружение `wifi_scan`) |
+| `examples/camera_test/camera_test.cpp` | тест камеры MIPI-CSI (отдельное окружение `camera_test`) |
 | `data/` | файлы для LittleFS (звуки) |
 | `partitions.csv` | таблица разделов: 2 МБ программа, ~14 МБ файлы |
 | `platformio.ini` | настройки сборки и монитора |
@@ -60,6 +62,8 @@ pio device monitor
 | I2C | SDA GPIO7, SCL GPIO8 |
 | SD-карта | GPIO39–45 |
 | Wi-Fi / Bluetooth | через ESP32-C6 на плате, см. [docs/wifi.md](docs/wifi.md) |
+| Камера | разъём J1 «CSI» (15 pin, как у Raspberry Pi 4B), см. [docs/camera.md](docs/camera.md) |
+| Дисплей | разъём J2 «DSI» (MIPI-DSI) |
 
 Разъём P1: RST, 3V3, GND x3, IO28/SCK, IO29/MOSI, IO30/MISO, IO8/SCL, IO7/SDA,
 GPIO48, GPIO49, GPIO50, GPIO52, GPIO4, GPIO5, D1 (TX = GPIO37), D0 (RX = GPIO38).
