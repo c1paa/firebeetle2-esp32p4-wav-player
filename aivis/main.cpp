@@ -11,6 +11,7 @@
 #include "button.h"
 #include "c6ota.h"
 #include "camera.h"
+#include "mic.h"
 #include "net.h"
 #include "ota.h"
 #include "esp_chip_info.h"
@@ -19,7 +20,7 @@
 #include "esp_mac.h"
 #include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.8.0"
+#define FW_VERSION "aivis-arduino-p4 0.9.0"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
@@ -58,7 +59,7 @@ static String infoJson() {
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
   if (otaAvailable()) feats += ",\"ota\"";
-  feats += ",\"c6ota\"";
+  feats += ",\"c6ota\",\"mic\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
@@ -267,6 +268,10 @@ static void command(String line, uint8_t ch) {
                ",\"psram_free\":" + heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
     avclSendJson(AVCL_REPLY, j + "}", ch);
+  } else if (cmd == "mic") {  // voice commands: the host asks for the microphone while it listens
+    String msg;
+    bool ok = micCommand(args, ch, msg);
+    avclReply(cmd, ok, msg, id, ch);
   } else if (cmd == "c6") {  // versions: the C6's firmware and what this core expects
     avclReply(cmd, true, c6VersionJson(), id, ch);
   } else if (cmd == "wifi" || cmd == "phone") {
@@ -328,6 +333,7 @@ void setup() {
   (void)*(volatile const char *)AIVIS_IMAGE_MARK;  // keep the mark: the linker drops what nobody reads
   otaBegin();
   audioBegin();
+  micBegin();
   avclSetFastHandler(fastLine);
   buttonBegin([]() -> bool { return s_camDone; });
   esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
