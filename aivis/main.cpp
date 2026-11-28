@@ -16,18 +16,20 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.6.0"
+#define FW_VERSION "aivis-arduino-p4 0.7.0"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
 extern "C" __attribute__((used)) const char AIVIS_IMAGE_MARK[] = "AIVIS-FIRMWARE:" FW_VERSION ";OTA:1";
-static bool s_stream = false;  // preview allowed by the host ("stream on")
-static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
+// preview, per channel ([0] USB, [1] TCP): each host gets only the frames it asked for ("stream on", "credit N")
+static bool s_stream[2];
+static int s_credits[2];
+static inline int chIdx(uint8_t ch) { return ch == AVCL_TCP ? 1 : 0; }
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
 static uint32_t s_previewN = 0;
 static volatile bool s_camDone = false;  // the camera task finished (successfully or not)
-static volatile bool s_hostSeen = false; // a host said hello (somebody gets button presses)
 
 static String infoJson() {
   esp_chip_info_t chip;
@@ -42,7 +44,10 @@ static String infoJson() {
                     "\"type\":\"enum\",\"options\":[\"auto\",\"manual\"],\"value\":\"") +
              (s_aeAuto ? "auto" : "manual") + "\"}," +
              "{\"name\":\"volume\",\"group\":\"Звук\",\"label\":\"Громкость динамика, % (MAX98357A на 3.3 В: не "
-             "больше ~0.8 Вт)\",\"type\":\"int\",\"min\":0,\"max\":100,\"step\":5,\"value\":" + audioVolume() + "}," +
+             "больше ~0.8 Вт); шкала в дБ: 5 % = 1.5 дБ\",\"type\":\"int\",\"min\":15,\"max\":100,\"step\":5,\"value\":" +
+             audioVolume() + "}," +
+             "{\"name\":\"dsp\",\"group\":\"Звук\",\"label\":\"Обработка речи для маленького динамика (срез низов, "
+             "компрессор, ограничитель)\",\"type\":\"bool\",\"value\":" + (audioDsp() ? "true" : "false") + "}," +
              controls.substring(1);
   // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
   // best_of: "snap N" sends only the sharpest of N frames (the host then waits for one)
@@ -60,7 +65,8 @@ static String infoJson() {
 
 static String stateJson() {
   String s = camStateJson();
-  return String("{\"ae\":\"") + (s_aeAuto ? "auto" : "manual") + "\",\"volume\":" + audioVolume() + "," + s.substring(1);
+  return String("{\"ae\":\"") + (s_aeAuto ? "auto" : "manual") + "\",\"volume\":" + audioVolume() + ",\"dsp\":" +
+         (audioDsp() ? "true" : "false") + "," + s.substring(1);
 }
 
 static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
@@ -73,9 +79,9 @@ static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
 }
 
 // exposure first (focus contrast needs a picture that is not black or white), then focus, then N stills
-static void snap(int count, const String &id) {
+static void snap(int count, const String &id, uint8_t ch) {
   if (!s_camDone || !camReady()) {
-    avclReply("snap", false, "камера не готова: " + camError(), id);
+    avclReply("snap", false, "камера не готова: " + camError(), id, ch);
     return;
   }
   count = constrain(count, 1, 5);
@@ -83,7 +89,8 @@ static void snap(int count, const String &id) {
   int aeSteps = 0;
   if (s_aeAuto)
     for (; aeSteps < 8; aeSteps++) {
-      camGrab();
+      if (!camGrab()) return avclReply("snap", false, "камера не дала кадр", id, ch);
+      esp_task_wdt_reset();
       if (camAutoExposureStep()) break;
       camDrop(2);  // a new exposure shows two frames later
     }
@@ -107,7 +114,8 @@ static void snap(int count, const String &id) {
   float bestSharp = -1;
   String sharps;
   for (int i = 0; i < count; i++) {
-    camGrab();
+    if (!camGrab()) return avclReply("snap", false, "камера не дала кадр", id, ch);
+    esp_task_wdt_reset();
     float sh = camSharpness();
     sharps += String(i ? "," : "") + String(sh, 1);
     if (sh <= bestSharp) continue;
@@ -115,7 +123,7 @@ static void snap(int count, const String &id) {
     size_t n;
     uint32_t ms;
     if (!camJpeg(q, &jpg, &n, &ms)) {
-      avclReply("snap", false, "JPEG не получился", id);
+      avclReply("snap", false, "JPEG не получился", id, ch);
       return;
     }
     if (n > bestCap) {
@@ -124,7 +132,7 @@ static void snap(int count, const String &id) {
       best = (uint8_t *)heap_caps_malloc(bestCap, MALLOC_CAP_SPIRAM);
       if (!best) {
         bestCap = 0;
-        avclReply("snap", false, "нет памяти под снимок", id);
+        avclReply("snap", false, "нет памяти под снимок", id, ch);
         return;
       }
     }
@@ -133,10 +141,11 @@ static void snap(int count, const String &id) {
     bestSharp = sh;
     jpegMs = ms;
   }
+  if (!bestN) return avclReply("snap", false, "ни одного кадра", id, ch);
   uint32_t ts = millis();
   String meta = frameMeta("snap", 1, q, jpegMs);
   meta = meta.substring(0, meta.length() - 1) + ",\"of\":" + count + ",\"sharp\":[" + sharps + "]}";
-  avclSendFrame(AVCL_FRAME, meta, best, bestN);
+  avclSendFrame(AVCL_FRAME, meta, best, bestN, ch);  // to the host that asked
   sendMax = millis() - ts;
   bytes = bestN;
   uint32_t tEnd = millis();
@@ -144,23 +153,32 @@ static void snap(int count, const String &id) {
   avclReply("snap", true,
             String("лучший из ") + count + " (резкость " + sharps + "); экспозиция " + (tAe - t0) + " мс (" + aeSteps + " шаг.), фокус " + (tAf - tAe) +
                 " мс, кадры " + (tEnd - tAf) + " мс (" + bytes / 1024 + " КБ, самый долгий " + sendMax + " мс; USB " + s_usbUs / 1000 + " мс, Wi-Fi " + s_tcpUs / 1000 + " мс)",
-            id);
+            id, ch);
+}
+
+static uint8_t previewMask() {
+  uint8_t m = 0;
+  if (s_stream[0] && s_credits[0] > 0 && avclHostAlive(AVCL_USB)) m |= AVCL_USB;
+  if (s_stream[1] && s_credits[1] > 0 && avclHostAlive(AVCL_TCP)) m |= AVCL_TCP;
+  return m;
 }
 
 static void preview() {
   if (!s_camDone) return;
-  if (!s_stream || s_credits <= 0 || !camReady() || !camGrab()) return;
+  uint8_t mask = previewMask();
+  if (!mask || !camReady() || !camGrab()) return;
   if (s_aeAuto && (s_previewN++ % 3) == 0) camAutoExposureStep();
   const uint8_t *jpg;
   size_t n;
   uint32_t ms;
   if (camJpeg(45, &jpg, &n, &ms)) {
-    avclSendFrame(AVCL_FRAME, frameMeta("preview", 1, 45, ms), jpg, n);
-    s_credits--;
+    avclSendFrame(AVCL_FRAME, frameMeta("preview", 1, 45, ms), jpg, n, mask);
+    if (mask & AVCL_USB) s_credits[0]--;
+    if (mask & AVCL_TCP) s_credits[1]--;
   }
 }
 
-static void command(String line) {
+static void command(String line, uint8_t ch) {
   String id;
   // USB noise when the host opens the port arrives glued to the first command ("\0\0\x10\0@\xE7hello"):
   // a command starts with a letter, '#' or '?'
@@ -177,25 +195,28 @@ static void command(String line) {
   String cmd = sp < 0 ? line : line.substring(0, sp), args = sp < 0 ? "" : line.substring(sp + 1);
   args.trim();
   if (cmd == "hello" || cmd == "?") {
-    s_hostSeen = true;
-    otaHostSeen();  // a firmware on trial after an update is kept: the link works
-    avclSendJson(AVCL_INFO, infoJson());
+    // a firmware on trial after an update is kept once the link it came over works: Wi-Fi (or USB when there is
+    // no Wi-Fi at all) - a USB hello alone would keep a firmware whose Wi-Fi is broken (failure review 29.11)
+    if (ch == AVCL_TCP || !netConfigured()) otaHostSeen();
+    avclSendJson(AVCL_INFO, infoJson(), ch);
   } else if (cmd == "state") {
-    avclSendJson(AVCL_STATE, stateJson());
+    avclSendJson(AVCL_STATE, stateJson(), ch);
   } else if (cmd == "stream") {
-    s_stream = args != "off";
-    if (!s_stream) s_credits = 0;
-    avclReply(cmd, true, s_stream ? "on" : "off", id);
+    int k = chIdx(ch);
+    s_stream[k] = args != "off";
+    if (!s_stream[k]) s_credits[k] = 0;
+    avclReply(cmd, true, s_stream[k] ? "on" : "off", id, ch);
   } else if (cmd == "credit") {
-    s_credits = constrain(s_credits + args.toInt(), 0, 8);
+    int k = chIdx(ch);
+    s_credits[k] = constrain(s_credits[k] + args.toInt(), 0, 8);
   } else if (cmd == "snap") {
-    snap(args.length() ? args.toInt() : 1, id);
+    snap(args.length() ? args.toInt() : 1, id, ch);
   } else if (cmd == "focus_scan") {
-    if (!s_camDone || !camReady()) return avclReply(cmd, false, camError(), id);
+    if (!s_camDone || !camReady()) return avclReply(cmd, false, camError(), id, ch);
     camGrab();
     AfResult r = camFocusScan();
     avclReply(cmd, true, String("линза ") + r.pos + ", резкость " + String(r.sharp, 1) + ", поиск " + r.kind + ", " +
-                             r.points + " точек, " + r.ms + " мс", id);
+                             r.points + " точек, " + r.ms + " мс", id, ch);
   } else if (cmd == "set") {
     int s2 = args.indexOf(' ');
     String name = s2 < 0 ? args : args.substring(0, s2), value = s2 < 0 ? "" : args.substring(s2 + 1);
@@ -205,7 +226,11 @@ static void command(String line) {
     if (name == "volume") {
       audioSetVolume(value.toInt());
       ok = true;
-      msg = String("громкость ") + audioVolume() + " %";
+      msg = String("громкость ") + audioVolume() + " % (не ниже 15: иначе очки немые)";
+    } else if (name == "dsp") {
+      audioSetDsp(value == "1" || value == "true" || value == "on");
+      ok = true;
+      msg = String("обработка речи ") + (audioDsp() ? "вкл" : "выкл");
     } else if (name == "ae") {
       s_aeAuto = value != "manual";
       ok = true;
@@ -214,28 +239,32 @@ static void command(String line) {
       if (name == "exposure_us" || name == "gain") s_aeAuto = false;  // a hand-set exposure is not overridden
       ok = camSetControl(name, value, msg);
     }
-    avclReply(cmd, ok, msg, id);
-    avclSendJson(AVCL_STATE, stateJson());
+    avclReply(cmd, ok, msg, id, ch);
+    avclSendJson(AVCL_STATE, stateJson(), ch);
   } else if (cmd == "tone") {
     String err, msg;
     audioCommand(cmd, args.c_str(), err, msg);
-    avclReply(cmd, !err.length(), err.length() ? err : msg, id);
+    avclReply(cmd, !err.length(), err.length() ? err : msg, id, ch);
   } else if (cmd == "ping") {
+    // memory too: a slow leak over hours shows here before it reboots the board (failure review 29.11)
     String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
-               ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"" + netState() + "\"";
+               ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"" + netState() +
+               "\",\"heap_int\":" + heap_caps_get_free_size(MALLOC_CAP_INTERNAL) +
+               ",\"heap_int_min\":" + heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) +
+               ",\"psram_free\":" + heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
-    avclSendJson(AVCL_REPLY, j + "}");
+    avclSendJson(AVCL_REPLY, j + "}", ch);
   } else if (cmd == "wifi" || cmd == "phone") {
     String msg;
     bool ok;
     netCommand(cmd, args, msg, ok);
-    avclReply(cmd, ok, msg, id);
+    avclReply(cmd, ok, msg, id, ch);
   } else if (cmd == "reboot") {
-    avclReply(cmd, true, "перезагружаюсь", id);
+    avclReply(cmd, true, "перезагружаюсь", id, ch);
     delay(100);
     ESP.restart();
   } else {
-    avclReply(cmd, false, "неизвестная команда: " + cmd, id);
+    avclReply(cmd, false, "неизвестная команда: " + cmd, id, ch);
   }
 }
 
@@ -253,7 +282,7 @@ static void cameraTask(void *) {
 
 // Speech lines, straight from the USB reading task (not through the main loop, which is busy with preview frames).
 // pcm_stop goes the same way: it must stay in order with the pcm lines of the next phrase.
-static bool fastLine(const String &line) {
+static bool fastLine(const String &line, uint8_t ch) {
   if (otaLine(line)) return true;  // firmware update: in order, not behind the busy main loop
   if (line.startsWith("pcm ")) {
     String err, msg;
@@ -269,7 +298,9 @@ static bool fastLine(const String &line) {
   }
   if (line == "pcm_stop") {
     audioStop();
-    avclReply("pcm_stop", true, "очередь звука сброшена", "");
+    // queued, not sent here: this runs in a reading task, and waiting for a frame to finish going out would stop
+    // reading the link - the host's next 65 KB of speech then filled the TCP window (failure review 29.11)
+    avclPost(AVCL_REPLY, "{\"cmd\":\"pcm_stop\",\"ok\":true,\"msg\":\"очередь звука сброшена\"}", ch);
     return true;
   }
   return false;
@@ -281,17 +312,24 @@ void setup() {
   otaBegin();
   audioBegin();
   avclSetFastHandler(fastLine);
-  buttonBegin([]() -> bool { return s_hostSeen && s_camDone; });
+  buttonBegin([]() -> bool { return s_camDone; });
   esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
   delay(300);
   avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
   avclSendJson(AVCL_INFO, infoJson());
   xTaskCreatePinnedToCore(cameraTask, "camera", 8192, nullptr, 5, nullptr, 1);
+  // Watchdog on the main loop: if the camera driver never returns a frame, loop() would hang for good (the user
+  // hears 20 s of nothing on every press). 30 s: a snapshot with a full focus search takes ~3 s.
+  esp_task_wdt_config_t wdt = {.timeout_ms = 30000, .idle_core_mask = 1, .trigger_panic = true};
+  esp_task_wdt_reconfigure(&wdt);
+  esp_task_wdt_add(nullptr);
 }
 
 void loop() {
+  esp_task_wdt_reset();
   String line;
-  while (avclReadLine(line)) command(line);
+  uint8_t ch;
+  while (avclReadLine(line, ch)) command(line, ch);
   preview();
-  if (!s_stream || s_credits <= 0) delay(5);
+  if (!previewMask()) delay(5);
 }

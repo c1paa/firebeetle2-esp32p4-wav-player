@@ -31,15 +31,37 @@ static void dropSock() {
   }
 }
 
-// Every packet goes to every channel: USB (when a host is plugged in) and TCP (when connected), as in the ESP-IDF
-// firmware (camlab_link.c). Called with s_lock held.
 uint32_t s_usbUs, s_tcpUs;  // time spent writing to each channel (snap reports it)
+static volatile uint32_t s_rxMs[2];      // last byte from the host: [0] USB, [1] TCP (0 = never)
+static volatile bool s_remoteFresh;      // a new socket: drop the half line of the old one
 
-static void out(const void *data, size_t n) {
+static inline int idx(uint8_t ch) { return ch == AVCL_TCP ? 1 : 0; }
+
+uint32_t avclSinceRx(uint8_t ch) {
+  uint32_t t = s_rxMs[idx(ch)];
+  return t ? millis() - t : 0x7FFFFFFF;
+}
+
+bool avclHostAlive(uint8_t ch) {
+  if (ch == AVCL_TCP) return s_sock >= 0 && avclSinceRx(AVCL_TCP) < 15000;
+  return avclSinceRx(AVCL_USB) < 10000;
+}
+
+uint8_t avclPrimary() {
+  if (avclHostAlive(AVCL_TCP)) return AVCL_TCP;
+  if (avclHostAlive(AVCL_USB)) return AVCL_USB;
+  return 0;
+}
+
+// Called with s_lock held. USB: while its host talks, or when there is no TCP (a listening monitor).
+static void out(uint8_t ch, const void *data, size_t n) {
+  if ((ch & AVCL_USB) && (s_sock < 0 || avclHostAlive(AVCL_USB))) {
+    uint32_t t = micros();
+    Serial.write((const uint8_t *)data, n);
+    s_usbUs += micros() - t;
+  }
+  if (!(ch & AVCL_TCP) || s_sock < 0) return;
   uint32_t t = micros();
-  Serial.write((const uint8_t *)data, n);
-  s_usbUs += micros() - t;
-  if (s_sock < 0) return;
   t = micros();
   struct Acc {
     uint32_t t0;
@@ -61,6 +83,8 @@ void avclAttachSocket(int fd) {
   xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
   dropSock();
   s_sock = fd;
+  s_rxMs[1] = millis();  // the heartbeat window starts now
+  s_remoteFresh = true;
   xSemaphoreGiveRecursive(s_lock);
 }
 
@@ -72,7 +96,8 @@ void avclDetachSocket(int fd) {
 
 bool avclSocketUp(int fd) { return fd >= 0 && s_sock == fd; }
 
-void avclSend(AvclType type, const void *a, size_t na, const void *b, size_t nb, const void *c, size_t nc) {
+void avclSendTo(uint8_t ch, AvclType type, const void *a, size_t na, const void *b, size_t nb, const void *c,
+                size_t nc) {
   uint32_t crc = avclCrc32(0, a, na);
   if (nb) crc = avclCrc32(crc, b, nb);
   if (nc) crc = avclCrc32(crc, c, nc);
@@ -82,26 +107,29 @@ void avclSend(AvclType type, const void *a, size_t na, const void *b, size_t nb,
   uint8_t h[16] = {'A', 'V', 'C', 'L', (uint8_t)type, 0, (uint8_t)seq, (uint8_t)(seq >> 8),
                    (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16), (uint8_t)(len >> 24),
                    (uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
-  out(h, sizeof h);
-  if (na) out(a, na);
-  if (nb) out(b, nb);
-  if (nc) out(c, nc);
+  out(ch, h, sizeof h);
+  if (na) out(ch, a, na);
+  if (nb) out(ch, b, nb);
+  if (nc) out(ch, c, nc);
   xSemaphoreGiveRecursive(s_lock);
 }
 
-void avclSendJson(AvclType type, const String &json) { avclSend(type, json.c_str(), json.length()); }
+void avclSendJson(AvclType type, const String &json, uint8_t ch) { avclSendTo(ch, type, json.c_str(), json.length()); }
 
-void avclSendFrame(AvclType type, const String &metaJson, const uint8_t *image, size_t n) {
+void avclSendFrame(AvclType type, const String &metaJson, const uint8_t *image, size_t n, uint8_t ch) {
   uint8_t ml[2] = {(uint8_t)metaJson.length(), (uint8_t)(metaJson.length() >> 8)};
-  avclSend(type, ml, 2, metaJson.c_str(), metaJson.length(), image, n);
+  avclSendTo(ch, type, ml, 2, metaJson.c_str(), metaJson.length(), image, n);
 }
 
 // Log lines never go to USB from the place they were written: a log raised inside the USB driver or by a task
 // already in the middle of a packet would wait for itself (28.11: with the host sending "hello" every 0.7 s the
 // board stopped answering). They go to a queue (dropped when full, never blocking the writer) and a task sends them.
+// The same queue carries other short packets that must not block their sender (avclPost: button presses,
+// answers from the reading tasks).
 struct LogMsg {
+  uint8_t type, ch;
   uint16_t n;
-  char s[238];
+  char s[236];
 };
 static QueueHandle_t s_logq;
 
@@ -109,19 +137,31 @@ static void logLine(const char *s, size_t n) {
   while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
   if (!n || !s_logq) return;
   LogMsg m;
+  m.type = AVCL_LOG;
+  m.ch = AVCL_ALL;
   m.n = n < sizeof m.s ? n : sizeof m.s;
   memcpy(m.s, s, m.n);
   xQueueSend(s_logq, &m, 0);
 }
 
+bool avclPost(AvclType type, const String &json, uint8_t ch) {
+  if (!s_logq || json.length() > sizeof(LogMsg::s)) return false;
+  LogMsg m;
+  m.type = type;
+  m.ch = ch;
+  m.n = json.length();
+  memcpy(m.s, json.c_str(), m.n);
+  return xQueueSend(s_logq, &m, 0) == pdTRUE;
+}
+
 static void logTask(void *) {
   LogMsg m;
   for (;;)
-    if (xQueueReceive(s_logq, &m, portMAX_DELAY) == pdTRUE) avclSend(AVCL_LOG, m.s, m.n);
+    if (xQueueReceive(s_logq, &m, portMAX_DELAY) == pdTRUE) avclSendTo(m.ch, (AvclType)m.type, m.s, m.n);
 }
 
 void avclLog(const char *fmt, ...) {
-  char buf[238];
+  char buf[236];
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(buf, sizeof buf, fmt, ap);
@@ -130,44 +170,55 @@ void avclLog(const char *fmt, ...) {
 }
 
 static int logHook(const char *fmt, va_list ap) {
-  char buf[238];
+  char buf[236];
   int n = vsnprintf(buf, sizeof buf, fmt, ap);
   if (n > 0) logLine(buf, n < (int)sizeof buf ? n : sizeof buf - 1);
   return n;
 }
 
-void avclReply(const String &cmd, bool ok, const String &msg, const String &id) {
+void avclReply(const String &cmd, bool ok, const String &msg, const String &id, uint8_t ch) {
   String j = "{\"cmd\":\"" + jsonEscape(cmd) + "\",\"ok\":" + (ok ? "true" : "false") + ",\"msg\":\"" + jsonEscape(msg) +
              "\"";
   if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
   j += "}";
-  avclSendJson(AVCL_REPLY, j);
+  avclSendJson(AVCL_REPLY, j, ch);
 }
 
 // Commands are read by their own task: the main loop may be busy for seconds (focus search, a 3-frame burst of
 // ~300 KB JPEGs) and if nobody empties the USB input meanwhile, the host's write blocks, the host stops reading,
 // and our frame writes time out - a deadlock (28.11, Camera Lab: "Write timeout"). The ESP-IDF firmware read USB
 // in its own task for the same reason.
+struct LineMsg {
+  String *line;
+  uint8_t ch;
+};
 static QueueHandle_t s_lines;
 static AvclFastHandler s_fast;
 
 void avclSetFastHandler(AvclFastHandler h) { s_fast = h; }
 
-static void feed(String &buf, char ch) {
-  if (ch == '\n' || ch == '\r') {
+static void feed(String &buf, char c, uint8_t ch) {
+  if (c == '\n' || c == '\r') {
     if (buf.length()) {
       // speech: ~180 lines a second; the main loop is busy for 0.2 s with every preview JPEG, the queue would
       // overflow and the voice would stutter. Such lines are handled right here, in their order.
-      if (s_fast && s_fast(buf)) {
+      if (s_fast && s_fast(buf, ch)) {
         buf = "";
         return;
       }
-      String *l = new String(buf);
-      if (xQueueSend(s_lines, &l, 0) != pdTRUE) delete l;  // a flood: drop, never block the reader
+      LineMsg m = {new String(buf), ch};
+      if (xQueueSend(s_lines, &m, 0) != pdTRUE) {  // a flood: drop, never block the reader - but say so
+        static uint32_t lastWarn;
+        if (millis() - lastWarn > 1000) {
+          lastWarn = millis();
+          avclLog("команды: очередь полна, строка «%.40s» потеряна", m.line->c_str());
+        }
+        delete m.line;
+      }
       buf = "";
     }
   } else if (buf.length() < 1024) {
-    buf += ch;
+    buf += c;
   }
 }
 
@@ -177,9 +228,10 @@ static void rxTask(void *) {
   for (;;) {
     bool got = false;
     while (Serial.available()) {
-      feed(buf, (char)Serial.read());
+      feed(buf, (char)Serial.read(), AVCL_USB);
       got = true;
     }
+    if (got) s_rxMs[0] = millis();
     // Bytes the host sent before the Arduino USB driver started (the board resets when a host opens the port, and
     // Camera Lab says "hello" right away) stay in the 64-byte USB FIFO: the driver clears the pending interrupt flags
     // at start, so nobody reads them, the FIFO stays full and the host can never send again (28.11: no command was
@@ -196,7 +248,7 @@ static void rxTask(void *) {
       if (millis() - stuckSince > 50) {
         uint8_t b[64];
         int n = usb_serial_jtag_ll_read_rxfifo(b, sizeof b);
-        for (int i = 0; i < n; i++) feed(buf, (char)b[i]);
+        for (int i = 0; i < n; i++) feed(buf, (char)b[i], AVCL_USB);
         stuckSince = 0;
       }
     } else {
@@ -208,14 +260,20 @@ static void rxTask(void *) {
 
 void avclFeedRemote(const uint8_t *data, size_t n) {
   static String buf;  // only the network task calls this
-  for (size_t i = 0; i < n; i++) feed(buf, (char)data[i]);
+  if (s_remoteFresh) {  // a half line left by the previous connection must not prefix the first command
+    s_remoteFresh = false;
+    buf = "";
+  }
+  if (n) s_rxMs[1] = millis();
+  for (size_t i = 0; i < n; i++) feed(buf, (char)data[i], AVCL_TCP);
 }
 
-bool avclReadLine(String &line) {
-  String *l = nullptr;
-  if (!s_lines || xQueueReceive(s_lines, &l, 0) != pdTRUE || !l) return false;
-  line = *l;
-  delete l;
+bool avclReadLine(String &line, uint8_t &ch) {
+  LineMsg m = {nullptr, 0};
+  if (!s_lines || xQueueReceive(s_lines, &m, 0) != pdTRUE || !m.line) return false;
+  line = *m.line;
+  ch = m.ch;
+  delete m.line;
   return true;
 }
 
@@ -257,6 +315,7 @@ void avclBegin() {
   s_logq = xQueueCreate(48, sizeof(LogMsg));
   xTaskCreatePinnedToCore(logTask, "avcl_log", 4096, nullptr, 3, nullptr, 0);
   esp_log_set_vprintf(logHook);
-  s_lines = xQueueCreate(32, sizeof(String *));
-  xTaskCreatePinnedToCore(rxTask, "avcl_rx", 4096, nullptr, 6, nullptr, 0);
+  s_lines = xQueueCreate(32, sizeof(LineMsg));
+  // 8 KB: a firmware update over USB runs in this task (ota.cpp: base64 piece + flash write)
+  xTaskCreatePinnedToCore(rxTask, "avcl_rx", 8192, nullptr, 6, nullptr, 0);
 }

@@ -21,3 +21,5 @@ void netBegin(void (*onConnect)());
 bool netCommand(const String &cmd, const String &args, String &msg, bool &ok);  // true if it was a net command
 String netStateJson();   // "net" object for INFO / ping
 const char *netState();  // off / no_config / connecting / no_ap / got_ip / phone
+bool netConfigured();    // Wi-Fi is on and has a network
+void netKick();          // look for the host now (a button press during an outage)

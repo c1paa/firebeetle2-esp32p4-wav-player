@@ -7,5 +7,6 @@
 #pragma once
 #include <Arduino.h>
 
-// canDeliver: a host is there and the camera has finished starting; until then a press waits (at most 20 s)
+// canDeliver: the camera has finished starting; a press waits for that and for a live host (avclPrimary) at most
+// 8 s, then the board says "Нет связи с телефоном" itself
 void buttonBegin(bool (*canDeliver)());
