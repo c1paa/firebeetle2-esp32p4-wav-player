@@ -12,10 +12,11 @@
 #include "camera.h"
 #include "net.h"
 #include "esp_chip_info.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 
-static const char *FW = "aivis-arduino-p4 0.4.0";
+static const char *FW = "aivis-arduino-p4 0.5.0";
 static bool s_stream = false;  // preview allowed by the host ("stream on")
 static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
@@ -39,7 +40,8 @@ static String infoJson() {
              "больше ~0.8 Вт)\",\"type\":\"int\",\"min\":0,\"max\":100,\"step\":5,\"value\":" + audioVolume() + "}," +
              controls.substring(1);
   // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
-  String feats = camReady() ? "\"snap\",\"burst\",\"focus_scan\"" : "";
+  // best_of: "snap N" sends only the sharpest of N frames (the host then waits for one)
+  String feats = camReady() ? "\"snap\",\"burst\",\"best_of\",\"focus_scan\"" : "";
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
@@ -71,16 +73,38 @@ static void snap(int count, const String &id) {
     return;
   }
   count = constrain(count, 1, 5);
+  uint32_t t0 = millis();
+  int aeSteps = 0;
   if (s_aeAuto)
-    for (int i = 0; i < 8; i++) {
+    for (; aeSteps < 8; aeSteps++) {
       camGrab();
       if (camAutoExposureStep()) break;
-      camDrop(2);
+      camDrop(2);  // a new exposure shows two frames later
     }
-  camFocusScan();
+  uint32_t tAe = millis();
+  // Too dark even at the longest exposure and highest gain: there is nothing to focus on (contrast is noise) and
+  // nothing to read; the host says "темно" 2 s sooner. Brightness in the centre: 90th percentile, 0..255.
+  if (s_aeAuto && camExposureMaxed() && camZoneP90() < 60) camSkipFocus("темно");
+  else camFocusScan();
+  uint32_t tAf = millis();
+  // The sharpest of `count` frames, chosen here, is the only one sent. 28.11 on school Wi-Fi: 3 frames (~970 KB)
+  // took 0.7 s, and every third read one of them stalled for ~2 s more (lost packets wait for lwIP's retransmit
+  // timer); the host then gave up on it. One frame: a third of the bytes and of the chances to hit a loss.
+  // Sharpness: the same centre-zone contrast as the focus search (the host's choice was by sharpness too).
   int q = camJpegQuality();
+  uint32_t sendMax = 0, bytes = 0, jpegMs = 0;
+  extern uint32_t s_usbUs, s_tcpUs;
+  s_usbUs = s_tcpUs = 0;
+  static uint8_t *best = nullptr;
+  static size_t bestCap = 0;
+  size_t bestN = 0;
+  float bestSharp = -1;
+  String sharps;
   for (int i = 0; i < count; i++) {
     camGrab();
+    float sh = camSharpness();
+    sharps += String(i ? "," : "") + String(sh, 1);
+    if (sh <= bestSharp) continue;
     const uint8_t *jpg;
     size_t n;
     uint32_t ms;
@@ -88,9 +112,33 @@ static void snap(int count, const String &id) {
       avclReply("snap", false, "JPEG не получился", id);
       return;
     }
-    avclSendFrame(AVCL_FRAME, frameMeta("snap", i + 1, q, ms), jpg, n);
+    if (n > bestCap) {
+      free(best);
+      bestCap = n + 64 * 1024;
+      best = (uint8_t *)heap_caps_malloc(bestCap, MALLOC_CAP_SPIRAM);
+      if (!best) {
+        bestCap = 0;
+        avclReply("snap", false, "нет памяти под снимок", id);
+        return;
+      }
+    }
+    memcpy(best, jpg, n);
+    bestN = n;
+    bestSharp = sh;
+    jpegMs = ms;
   }
-  avclReply("snap", true, String(count) + " кадр(ов)", id);
+  uint32_t ts = millis();
+  String meta = frameMeta("snap", 1, q, jpegMs);
+  meta = meta.substring(0, meta.length() - 1) + ",\"of\":" + count + ",\"sharp\":[" + sharps + "]}";
+  avclSendFrame(AVCL_FRAME, meta, best, bestN);
+  sendMax = millis() - ts;
+  bytes = bestN;
+  uint32_t tEnd = millis();
+  // where the time went (28.11: to find what makes the capture slow)
+  avclReply("snap", true,
+            String("лучший из ") + count + " (резкость " + sharps + "); экспозиция " + (tAe - t0) + " мс (" + aeSteps + " шаг.), фокус " + (tAf - tAe) +
+                " мс, кадры " + (tEnd - tAf) + " мс (" + bytes / 1024 + " КБ, самый долгий " + sendMax + " мс; USB " + s_usbUs / 1000 + " мс, Wi-Fi " + s_tcpUs / 1000 + " мс)",
+            id);
 }
 
 static void preview() {

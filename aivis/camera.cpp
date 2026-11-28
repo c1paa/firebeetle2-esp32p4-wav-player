@@ -256,9 +256,14 @@ bool camJpeg(int quality, const uint8_t **data, size_t *size, uint32_t *ms) {
 
 // ---------------------------------------------------------------- exposure
 
+static bool s_aeMaxed;  // the last step could not brighten any more (longest exposure, highest gain)
+
+bool camExposureMaxed() { return s_aeMaxed; }
+
 bool camAutoExposureStep() {
   float p90 = camZoneP90();
   if (p90 < 0) return false;
+  s_aeMaxed = false;
   float ratio = TARGET_P90 / fmaxf(p90, 8.0f);
   if (p90 >= 250) ratio = 0.5f;  // clipped: the true value is unknown, halve
   if (fabsf(ratio - 1.0f) < 0.08f) return true;
@@ -266,51 +271,97 @@ bool camAutoExposureStep() {
   float budget = (float)s_expUs * s_gain * ratio;  // exposure x gain needed
   int exp = (int)fminf(budget, (float)MAX_EXPOSURE_US);
   float gain = fmaxf(1.0f, budget / (float)exp);
+  int oldExp = s_expUs;
+  float oldGain = s_gain;
   camSetExposureUs(exp);
   camSetGain(gain);
+  // nothing changed: the sensor is at its limit (28.11: in the dark all 8 steps ran, ~0.9 s, for nothing)
+  if (s_expUs == oldExp && fabsf(s_gain - oldGain) < 0.01f) {
+    s_aeMaxed = ratio > 1.0f;
+    return true;
+  }
   return false;
 }
 
 // ---------------------------------------------------------------- focus search
 
+// Sharpness with the lens at `pos`. The frame being read out when the lens moves is partly old, so the second frame
+// that *arrives* after the move is measured. Frames already waiting in the driver's queue (returned at once) do not
+// count. 28.11: a fixed "drop 2, take 1" waited 3 frame times (~110 ms a point, 22 points = 2.4 s).
 static float measureAt(int pos) {
   camSetFocus(pos);
-  camDrop(2);  // the lens settles, frames already queued are old
-  camGrab();
+  for (int fresh = 0, tries = 0; fresh < 2 && tries < 5; tries++) {
+    uint32_t t = micros();
+    camGrab();
+    if (micros() - t > 4000) fresh++;  // waited for it: it was being read out after the move
+  }
   return camSharpness();
 }
 
-static void scan(int from, int to, int step, int &bestPos, float &best, float &worst, int &points) {
-  for (int p = constrain(from, 0, 1023); p <= constrain(to, 0, 1023); p += step) {
-    float s = measureAt(p);
+struct Search {
+  int bestPos = -1, points = 0;
+  float best = -1, worst = -1;
+  void add(int pos, float sh) {
     points++;
-    if (s > best) {
-      best = s;
-      bestPos = p;
-    }
-    if (worst < 0 || s < worst) worst = s;
+    if (sh > best) best = sh, bestPos = pos;
+    if (worst < 0 || sh < worst) worst = sh;
+  }
+  float at(int pos) {
+    float sh = measureAt(constrain(pos, 0, 1023));
+    add(constrain(pos, 0, 1023), sh);
+    return sh;
+  }
+};
+
+// climb from `pos` in steps of `step` while the picture gets sharper; returns the sharpest position on the way
+static int climb(Search &s, int pos, float here, int step) {
+  for (;;) {
+    int next = pos + step;
+    if (next < 0 || next > 1023) return pos;
+    float sh = s.at(next);
+    if (sh <= here) return pos;
+    pos = next;
+    here = sh;
   }
 }
 
+// Contrast focus, fast path first:
+//   1. the last good lens position and +-32 around it (3 points): most reads are at about the same distance;
+//      if the middle is the sharpest, the peak is there; if a side is sharper, climb that way.
+//   2. no peak (first start, a flat or empty scene): the whole travel 256..1023 in steps of 64, stopping once the
+//      sharpness fell well below a clear peak (the page is usually 400..700: the far end is rarely needed).
+//   3. +-12, then +-6 around the best (2 + 2 points).
 AfResult camFocusScan() {
   AfResult r = {s_focus, 0, 0, 0, "full"};
   if (!s_ready) return r;
   uint32_t t0 = millis();
-  int bestPos = s_focus, points = 0;
-  float best = -1, worst = -1;
+  Search s;
   bool quick = false;
-  if (s_lastGood >= 0) {  // most reads are at about the same distance as the last one
-    scan(s_lastGood - 48, s_lastGood + 48, 24, bestPos, best, worst, points);
-    quick = bestPos != constrain(s_lastGood - 48, 0, 1023) && bestPos != constrain(s_lastGood + 48, 0, 1023) &&
-            best >= 1.2f * worst;
+  if (s_lastGood >= 0) {
+    int c = constrain(s_lastGood, 32, 991);
+    float mid = s.at(c), lo = s.at(c - 32), hi = s.at(c + 32);
+    if (s.best >= 1.15f * s.worst) {  // the picture changes with the lens: there is something to focus on
+      quick = true;
+      if (lo > mid && lo >= hi) climb(s, c - 32, lo, -32);
+      else if (hi > mid) climb(s, c + 32, hi, 32);
+    }
   }
-  if (!quick) {  // 256: below the far end measured for a room
-    best = -1;
-    worst = -1;
-    scan(256, 1023, 64, bestPos, best, worst, points);
+  if (!quick) {
+    s = Search();
+    int below = 0;  // points in a row well below a clear peak: two = past it, stop
+    for (int pos = 256; pos <= 1023 && below < 2; pos += 64) {
+      float sh = s.at(pos);
+      below = (s.best >= 1.5f * s.worst && sh < 0.6f * s.best) ? below + 1 : 0;
+    }
   }
-  int around = bestPos;
-  scan(around - 16, around + 16, 8, bestPos, best, worst, points);
+  for (int d : {12, 6}) {
+    int c = s.bestPos;
+    s.at(c - d);
+    s.at(c + d);
+  }
+  int bestPos = s.bestPos;
+  float best = s.best, worst = s.worst;
+  int points = s.points;
   camSetFocus(bestPos);
   camDrop(2);
   r = {bestPos, best, (int)(millis() - t0), points, quick ? "quick" : "full"};
@@ -325,6 +376,11 @@ AfResult camFocusScan() {
 }
 
 AfResult camLastFocus() { return s_af; }
+
+void camSkipFocus(const char *why) {
+  s_af = {s_focus, camSharpness(), 0, 0, why};
+  avclLog("фокус: не ищу (%s), линза %d", why, s_focus);
+}
 
 // ---------------------------------------------------------------- controls for the host
 

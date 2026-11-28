@@ -30,7 +30,8 @@ bool camSetFocus(int pos);        // 0..1023, DW9807
 int camExposureUs();
 float camGain();
 int camFocus();
-bool camAutoExposureStep();       // one step towards paper white in the centre; true when settled
+bool camAutoExposureStep();       // one step towards paper white in the centre; true when settled (or at its limit)
+bool camExposureMaxed();          // the last step wanted more light than the sensor can give (too dark)
 
 struct AfResult {
   int pos;
@@ -40,6 +41,7 @@ struct AfResult {
   const char *kind;  // quick / full
 };
 AfResult camFocusScan();          // contrast search, starts from the last good position (kept across restarts)
+void camSkipFocus(const char *why);  // no search (too dark): the lens stays, the result says why
 AfResult camLastFocus();
 
 String camControlsJson();         // "controls" array for INFO

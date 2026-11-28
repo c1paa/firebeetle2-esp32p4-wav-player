@@ -33,9 +33,18 @@ static void dropSock() {
 
 // Every packet goes to every channel: USB (when a host is plugged in) and TCP (when connected), as in the ESP-IDF
 // firmware (camlab_link.c). Called with s_lock held.
+uint32_t s_usbUs, s_tcpUs;  // time spent writing to each channel (snap reports it)
+
 static void out(const void *data, size_t n) {
+  uint32_t t = micros();
   Serial.write((const uint8_t *)data, n);
+  s_usbUs += micros() - t;
   if (s_sock < 0) return;
+  t = micros();
+  struct Acc {
+    uint32_t t0;
+    ~Acc() { s_tcpUs += micros() - t0; }
+  } acc{t};
   const uint8_t *p = (const uint8_t *)data;
   while (n) {
     int k = send(s_sock, p, n, 0);

@@ -13,6 +13,7 @@
 
 static Preferences s_prefs;
 static String s_ssid, s_pass, s_phone;  // s_phone: "" = auto
+static String s_lastHost;                // "ip:port" that worked last time: tried first (no mDNS wait after a restart)
 static bool s_on = true;
 static volatile const char *s_state = "off";
 static volatile bool s_restart = false;  // settings changed: start Wi-Fi again
@@ -30,6 +31,7 @@ static void load() {
   s_pass = s_prefs.getString("pass", "");
   s_phone = s_prefs.getString("phone", "");
   s_on = s_prefs.getBool("on", true);
+  s_lastHost = s_prefs.getString("last", "");
   s_prefs.end();
 }
 
@@ -109,6 +111,19 @@ static int findHost() {
     if (fd >= 0) s_hostIp = ip.toString(), s_hostPort = port, s_how = "fixed";
     return fd;
   }
+  // 28.11: after a restart mDNS found Camera Lab only after ~30 s of retries; the last address answers at once
+  if (s_lastHost.length()) {
+    int c = s_lastHost.indexOf(':');
+    IPAddress ip;
+    if (c > 0 && ip.fromString(s_lastHost.substring(0, c))) {
+      int port = s_lastHost.substring(c + 1).toInt();
+      int fd = tcpConnect(ip, port);
+      if (fd >= 0) {
+        s_hostIp = ip.toString(), s_hostPort = port, s_how = "last";
+        return fd;
+      }
+    }
+  }
   int n = MDNS.queryService("aivis", "tcp");
   for (int i = 0; i < n; i++) {
     IPAddress ip = MDNS.address(i);
@@ -169,6 +184,10 @@ static void netTask(void *) {
       avclLog("Wi-Fi: %s, адрес %s, сигнал %d дБм, канал %d", s_ssid.c_str(), WiFi.localIP().toString().c_str(),
               (int)WiFi.RSSI(), (int)WiFi.channel());
       event("got_ip");
+      // Modem sleep off while connected: with it (the Arduino default) a 300 KB frame once took 2.1 s instead of
+      // 0.35 s (28.11, school Wi-Fi) - lost packets wait for lwIP's retransmit timer, and the host gave up on the
+      // third frame. Costs current; sleep between presses comes with the battery work.
+      WiFi.setSleep(false);
       if (!mdns) mdns = MDNS.begin("aivis-glasses");
       nextHost = 0;
     }
@@ -184,6 +203,13 @@ static void netTask(void *) {
     }
     hostTry = 0;
     s_kick = false;
+    String hp = s_hostIp + ":" + s_hostPort;
+    if (hp != s_lastHost) {
+      s_lastHost = hp;
+      s_prefs.begin("aivis_net", false);
+      s_prefs.putString("last", hp);
+      s_prefs.end();
+    }
     avclAttachSocket(fd);
     avclLog("сеть: подключился к %s:%d (%s)", s_hostIp.c_str(), s_hostPort, s_how.c_str());
     event("phone");
