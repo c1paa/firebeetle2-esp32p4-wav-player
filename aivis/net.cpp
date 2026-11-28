@@ -13,6 +13,7 @@
 #define SEND_TIMEOUT_S 3  // a host that stops reading for 3 s is dropped (a frame must not hang the board)
 #define HEARTBEAT_MS 15000  // a host that sent nothing for 15 s is gone (Mac asleep, phone left: no FIN ever comes)
 #define ALERT_AFTER_MS 5000 // the link was up and stays down this long: double tone + "Нет связи" (once an outage)
+#define DOZE_AFTER_MS 30000 // nothing to do this long: the Wi-Fi modem sleeps between beacons (power research 29.11)
 
 static Preferences s_prefs;
 static String s_ssid, s_pass, s_phone;  // s_phone: "" = auto
@@ -30,6 +31,42 @@ static void (*s_onConnect)();
 const char *netState() { return (const char *)s_state; }
 
 bool netConfigured() { return s_on && s_ssid.length() > 0; }
+
+// Wi-Fi modem sleep between presses (power research 29.11, aivis-capturesys docs/research-2026-11-29.md part 4):
+// the C6 draws ~78 mA awake and ~27.5 mA in modem sleep (DTIM1). Awake again at once on anything to do: a press,
+// a command, speech, a frame. Sending is not delayed by modem sleep; what the host sends waits up to one beacon
+// interval, so the modem wakes BEFORE the answer is needed (the press wakes it, the host's "snap" then comes at
+// once). Never asleep while a frame goes out: modem sleep made a 300 KB frame take 2.1 s instead of 0.35 s.
+static volatile uint32_t s_lastActive;
+static volatile bool s_dozing, s_psAllowed = true;
+static SemaphoreHandle_t s_psLock;
+
+static void setDoze(bool doze) {
+  if (!s_psLock) return;
+  xSemaphoreTake(s_psLock, portMAX_DELAY);
+  if (doze != s_dozing && WiFi.status() == WL_CONNECTED) {
+    WiFi.setSleep(doze);
+    s_dozing = doze;
+  }
+  xSemaphoreGive(s_psLock);
+}
+
+void netActivity() {
+  s_lastActive = millis();
+  if (s_dozing) setDoze(false);
+}
+
+bool netDozing() { return s_dozing; }
+bool netPowerSave() { return s_psAllowed; }
+
+void netSetPowerSave(bool on) {
+  s_psAllowed = on;
+  Preferences p;
+  p.begin("aivis_net", false);
+  p.putBool("ps", on);
+  p.end();
+  if (!on) netActivity();
+}
 
 // a button press during an outage: look for the host now instead of after the back-off pause
 static volatile bool s_retryNow;
@@ -238,6 +275,8 @@ static void netTask(void *) {
       // 0.35 s (28.11, school Wi-Fi) - lost packets wait for lwIP's retransmit timer, and the host gave up on the
       // third frame. Costs current; sleep between presses comes with the battery work.
       WiFi.setSleep(false);
+      s_dozing = false;
+      s_lastActive = millis();
       if (!mdns) mdns = MDNS.begin("aivis-glasses");
       nextHost = 0;
     }
@@ -277,6 +316,12 @@ static void netTask(void *) {
     uint8_t buf[1024];
     const char *why = "компьютер закрыл связь";
     while (avclSocketUp(fd) && !s_kick && !s_restart && WiFi.status() == WL_CONNECTED) {
+      if (audioBusy()) s_lastActive = millis();  // speech playing counts as work
+      if (s_psAllowed && !s_dozing && millis() - s_lastActive > DOZE_AFTER_MS) {
+        setDoze(true);
+        avclLog("сеть: %d с без дела — модем Wi-Fi спит между маяками (проснётся по нажатию / команде)",
+                DOZE_AFTER_MS / 1000);
+      }
       int n = recv(fd, buf, sizeof buf, 0);
       if (n > 0) {
         avclFeedRemote(buf, n);
@@ -305,7 +350,13 @@ static void netTask(void *) {
 void netBegin(void (*onConnect)()) {
   s_onConnect = onConnect;
   s_strLock = xSemaphoreCreateRecursiveMutex();
+  s_psLock = xSemaphoreCreateMutex();
+  s_lastActive = millis();
   load();
+  Preferences p;
+  p.begin("aivis_net", true);
+  s_psAllowed = p.getBool("ps", true);
+  p.end();
   // 8 KB: WiFi / mDNS / lwIP calls; core 0 next to the USB reader, the camera works on core 1
   xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 4, nullptr, 0);
 }

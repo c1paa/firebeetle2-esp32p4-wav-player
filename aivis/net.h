@@ -23,3 +23,7 @@ String netStateJson();   // "net" object for INFO / ping
 const char *netState();  // off / no_config / connecting / no_ap / got_ip / phone
 bool netConfigured();    // Wi-Fi is on and has a network
 void netKick();          // look for the host now (a button press during an outage)
+void netActivity();      // something to do (press, command, speech, frame): the Wi-Fi modem wakes up at once
+bool netDozing();        // the modem sleeps between beacons (30 s without anything to do)
+bool netPowerSave();     // modem sleep allowed (control "power_save", kept)
+void netSetPowerSave(bool on);

@@ -9,6 +9,7 @@
 #include "audio.h"
 #include "avcl.h"
 #include "button.h"
+#include "c6ota.h"
 #include "camera.h"
 #include "net.h"
 #include "ota.h"
@@ -18,7 +19,7 @@
 #include "esp_mac.h"
 #include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.7.0"
+#define FW_VERSION "aivis-arduino-p4 0.8.0"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
@@ -48,6 +49,8 @@ static String infoJson() {
              audioVolume() + "}," +
              "{\"name\":\"dsp\",\"group\":\"Звук\",\"label\":\"Обработка речи для маленького динамика (срез низов, "
              "компрессор, ограничитель)\",\"type\":\"bool\",\"value\":" + (audioDsp() ? "true" : "false") + "}," +
+             "{\"name\":\"power_save\",\"group\":\"Питание\",\"label\":\"Сон модема Wi-Fi через 30 с без дела (~-50 мА; "
+             "просыпается по нажатию)\",\"type\":\"bool\",\"value\":" + (netPowerSave() ? "true" : "false") + "}," +
              controls.substring(1);
   // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
   // best_of: "snap N" sends only the sharpest of N frames (the host then waits for one)
@@ -55,6 +58,7 @@ static String infoJson() {
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
   if (otaAvailable()) feats += ",\"ota\"";
+  feats += ",\"c6ota\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
@@ -173,6 +177,7 @@ static void preview() {
   uint32_t ms;
   if (camJpeg(45, &jpg, &n, &ms)) {
     avclSendFrame(AVCL_FRAME, frameMeta("preview", 1, 45, ms), jpg, n, mask);
+    if (mask & AVCL_TCP) netActivity();  // a preview over Wi-Fi: somebody is watching, frames must flow
     if (mask & AVCL_USB) s_credits[0]--;
     if (mask & AVCL_TCP) s_credits[1]--;
   }
@@ -194,6 +199,9 @@ static void command(String line, uint8_t ch) {
   int sp = line.indexOf(' ');
   String cmd = sp < 0 ? line : line.substring(0, sp), args = sp < 0 ? "" : line.substring(sp + 1);
   args.trim();
+  // real work wakes the Wi-Fi modem; the host's routine traffic (preview requests, pings) does not keep it awake
+  if (cmd != "ping" && cmd != "state" && cmd != "credit" && cmd != "stream" && cmd != "hello" && cmd != "?")
+    netActivity();
   if (cmd == "hello" || cmd == "?") {
     // a firmware on trial after an update is kept once the link it came over works: Wi-Fi (or USB when there is
     // no Wi-Fi at all) - a USB hello alone would keep a firmware whose Wi-Fi is broken (failure review 29.11)
@@ -227,6 +235,10 @@ static void command(String line, uint8_t ch) {
       audioSetVolume(value.toInt());
       ok = true;
       msg = String("громкость ") + audioVolume() + " % (не ниже 15: иначе очки немые)";
+    } else if (name == "power_save") {
+      netSetPowerSave(value == "1" || value == "true" || value == "on");
+      ok = true;
+      msg = String("сон модема Wi-Fi между нажатиями ") + (netPowerSave() ? "вкл" : "выкл");
     } else if (name == "dsp") {
       audioSetDsp(value == "1" || value == "true" || value == "on");
       ok = true;
@@ -249,11 +261,14 @@ static void command(String line, uint8_t ch) {
     // memory too: a slow leak over hours shows here before it reboots the board (failure review 29.11)
     String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
                ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"" + netState() +
-               "\",\"heap_int\":" + heap_caps_get_free_size(MALLOC_CAP_INTERNAL) +
+               "\",\"ps\":\"" + (netDozing() ? "doze" : "awake") + "\"" +
+               ",\"heap_int\":" + heap_caps_get_free_size(MALLOC_CAP_INTERNAL) +
                ",\"heap_int_min\":" + heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) +
                ",\"psram_free\":" + heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (id.length()) j += ",\"id\":\"" + jsonEscape(id) + "\"";
     avclSendJson(AVCL_REPLY, j + "}", ch);
+  } else if (cmd == "c6") {  // versions: the C6's firmware and what this core expects
+    avclReply(cmd, true, c6VersionJson(), id, ch);
   } else if (cmd == "wifi" || cmd == "phone") {
     String msg;
     bool ok;
@@ -284,7 +299,9 @@ static void cameraTask(void *) {
 // pcm_stop goes the same way: it must stay in order with the pcm lines of the next phrase.
 static bool fastLine(const String &line, uint8_t ch) {
   if (otaLine(line)) return true;  // firmware update: in order, not behind the busy main loop
+  if (c6otaLine(line)) return true;  // Wi-Fi co-processor update: the same
   if (line.startsWith("pcm ")) {
+    netActivity();  // speech is arriving
     String err, msg;
     audioCommand("pcm", line.c_str() + 4, err, msg);
     static uint32_t lastErr, bad;

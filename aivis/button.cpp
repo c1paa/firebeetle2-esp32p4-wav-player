@@ -56,6 +56,7 @@ static void buttonTask(void *) {
         downAt[i] = millis();
         // a short beep at once: the answer takes seconds (photo, recognition), the user must know the press was taken
         audioTone(1200, 60);
+        netActivity();  // the modem wakes now: the host's "snap" must not wait for the next beacon
         if (!avclPrimary()) netKick();  // during an outage: look for the host now, not after the back-off pause
       } else {
         int ms = millis() - downAt[i];
