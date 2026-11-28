@@ -1,0 +1,10 @@
+# AIVIS glasses firmware (env:aivis): two 3 MB app slots for updates over Wi-Fi (aivis/ota.cpp), smaller files.
+# The player (env:firebeetle2_esp32p4) keeps partitions.csv. After flashing AIVIS over USB with this table the
+# player's LittleFS sits elsewhere: going back to the player needs `pio run -t uploadfs` again.
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x300000,
+app1,     app,  ota_1,    0x310000, 0x300000,
+spiffs,   data, spiffs,   0x610000, 0x9E0000,
+coredump, data, coredump, 0xFF0000, 0x10000,

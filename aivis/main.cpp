@@ -11,12 +11,17 @@
 #include "button.h"
 #include "camera.h"
 #include "net.h"
+#include "ota.h"
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 
-static const char *FW = "aivis-arduino-p4 0.5.0";
+#define FW_VERSION "aivis-arduino-p4 0.6.0"
+static const char *FW = FW_VERSION;
+// A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
+// another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
+extern "C" __attribute__((used)) const char AIVIS_IMAGE_MARK[] = "AIVIS-FIRMWARE:" FW_VERSION ";OTA:1";
 static bool s_stream = false;  // preview allowed by the host ("stream on")
 static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
@@ -44,6 +49,7 @@ static String infoJson() {
   String feats = camReady() ? "\"snap\",\"burst\",\"best_of\",\"focus_scan\"" : "";
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
+  if (otaAvailable()) feats += ",\"ota\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
@@ -172,6 +178,7 @@ static void command(String line) {
   args.trim();
   if (cmd == "hello" || cmd == "?") {
     s_hostSeen = true;
+    otaHostSeen();  // a firmware on trial after an update is kept: the link works
     avclSendJson(AVCL_INFO, infoJson());
   } else if (cmd == "state") {
     avclSendJson(AVCL_STATE, stateJson());
@@ -247,6 +254,7 @@ static void cameraTask(void *) {
 // Speech lines, straight from the USB reading task (not through the main loop, which is busy with preview frames).
 // pcm_stop goes the same way: it must stay in order with the pcm lines of the next phrase.
 static bool fastLine(const String &line) {
+  if (otaLine(line)) return true;  // firmware update: in order, not behind the busy main loop
   if (line.startsWith("pcm ")) {
     String err, msg;
     audioCommand("pcm", line.c_str() + 4, err, msg);
@@ -269,6 +277,8 @@ static bool fastLine(const String &line) {
 
 void setup() {
   avclBegin();
+  (void)*(volatile const char *)AIVIS_IMAGE_MARK;  // keep the mark: the linker drops what nobody reads
+  otaBegin();
   audioBegin();
   avclSetFastHandler(fastLine);
   buttonBegin([]() -> bool { return s_hostSeen && s_camDone; });
