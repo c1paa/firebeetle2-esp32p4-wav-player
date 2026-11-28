@@ -4,6 +4,7 @@
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 
 static SemaphoreHandle_t s_lock;  // one packet at a time (recursive: a LOG from inside a send)
@@ -76,21 +77,37 @@ void avclReply(const String &cmd, bool ok, const String &msg, const String &id) 
   avclSendJson(AVCL_REPLY, j);
 }
 
-bool avclReadLine(String &line) {
-  static String buf;
-  while (Serial.available()) {
-    char ch = (char)Serial.read();
-    if (ch == '\n' || ch == '\r') {
-      if (buf.length()) {
-        line = buf;
-        buf = "";
-        return true;
+// Commands are read by their own task: the main loop may be busy for seconds (focus search, a 3-frame burst of
+// ~300 KB JPEGs) and if nobody empties the USB input meanwhile, the host's write blocks, the host stops reading,
+// and our frame writes time out - a deadlock (28.11, Camera Lab: "Write timeout"). The ESP-IDF firmware read USB
+// in its own task for the same reason.
+static QueueHandle_t s_lines;
+
+static void rxTask(void *) {
+  String buf;
+  for (;;) {
+    while (Serial.available()) {
+      char ch = (char)Serial.read();
+      if (ch == '\n' || ch == '\r') {
+        if (buf.length()) {
+          String *l = new String(buf);
+          if (xQueueSend(s_lines, &l, 0) != pdTRUE) delete l;  // a flood: drop, never block the reader
+          buf = "";
+        }
+      } else if (buf.length() < 1024) {
+        buf += ch;
       }
-    } else if (buf.length() < 1024) {
-      buf += ch;
     }
+    vTaskDelay(pdMS_TO_TICKS(2));
   }
-  return false;
+}
+
+bool avclReadLine(String &line) {
+  String *l = nullptr;
+  if (!s_lines || xQueueReceive(s_lines, &l, 0) != pdTRUE || !l) return false;
+  line = *l;
+  delete l;
+  return true;
 }
 
 String jsonEscape(const String &s) {
@@ -120,9 +137,12 @@ void avclBegin() {
   }
   s_lock = xSemaphoreCreateRecursiveMutex();
   Serial.setTxBufferSize(16384);  // a 300 KB JPEG goes out in pieces; bigger buffer, fewer stalls
+  Serial.setRxBufferSize(4096);
   Serial.begin(115200);           // USB-Serial-JTAG: the speed setting does not matter
   // A host that reads slowly must still get whole packets (a cut JPEG fails its CRC); with nobody reading, a
   // write gives up after 100 ms instead of blocking. Frames are only sent when a host asked (credit / snap).
   Serial.setTxTimeoutMs(100);
   esp_log_set_vprintf(logHook);
+  s_lines = xQueueCreate(32, sizeof(String *));
+  xTaskCreatePinnedToCore(rxTask, "avcl_rx", 4096, nullptr, 6, nullptr, 0);
 }

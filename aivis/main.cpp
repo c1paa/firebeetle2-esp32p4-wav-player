@@ -8,6 +8,7 @@
 #include "avcl.h"
 #include "camera.h"
 #include "esp_chip_info.h"
+#include "esp_log.h"
 #include "esp_mac.h"
 
 static const char *FW = "aivis-arduino-p4 0.1.0";
@@ -15,6 +16,7 @@ static bool s_stream = false;  // preview allowed by the host ("stream on")
 static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
 static uint32_t s_previewN = 0;
+static volatile bool s_camDone = false;  // the camera task finished (successfully or not)
 
 static String infoJson() {
   esp_chip_info_t chip;
@@ -53,7 +55,7 @@ static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
 
 // exposure first (focus contrast needs a picture that is not black or white), then focus, then N stills
 static void snap(int count, const String &id) {
-  if (!camReady()) {
+  if (!s_camDone || !camReady()) {
     avclReply("snap", false, "камера не готова: " + camError(), id);
     return;
   }
@@ -81,6 +83,7 @@ static void snap(int count, const String &id) {
 }
 
 static void preview() {
+  if (!s_camDone) return;
   if (!s_stream || s_credits <= 0 || !camReady() || !camGrab()) return;
   if (s_aeAuto && (s_previewN++ % 3) == 0) camAutoExposureStep();
   const uint8_t *jpg;
@@ -94,6 +97,11 @@ static void preview() {
 
 static void command(String line) {
   String id;
+  // USB noise when the host opens the port arrives glued to the first command ("\0\0\x10\0@\xE7hello"):
+  // a command starts with a letter, '#' or '?'
+  int k = 0;
+  while (k < (int)line.length() && !isalnum((uint8_t)line[k]) && line[k] != '#' && line[k] != '?') k++;
+  line = line.substring(k);
   line.trim();
   if (line.startsWith("#")) {
     int sp = line.indexOf(' ');
@@ -116,7 +124,7 @@ static void command(String line) {
   } else if (cmd == "snap") {
     snap(args.length() ? args.toInt() : 1, id);
   } else if (cmd == "focus_scan") {
-    if (!camReady()) return avclReply(cmd, false, camError(), id);
+    if (!s_camDone || !camReady()) return avclReply(cmd, false, camError(), id);
     camGrab();
     AfResult r = camFocusScan();
     avclReply(cmd, true, String("линза ") + r.pos + ", резкость " + String(r.sharp, 1) + ", поиск " + r.kind + ", " +
@@ -151,12 +159,22 @@ static void command(String line) {
   }
 }
 
+// The camera starts in its own task: finding the sensor can take long (the core tries every driver it has, ~16 s
+// on 28.11), and meanwhile the board must answer the host (else Camera Lab gives up: "unknown firmware").
+static void cameraTask(void *) {
+  if (!camBegin()) avclLog("камера не запустилась: %s", camError().c_str());
+  s_camDone = true;
+  avclSendJson(AVCL_INFO, infoJson());  // the host learns the camera's state and features
+  vTaskDelete(nullptr);
+}
+
 void setup() {
   avclBegin();
+  esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
   delay(300);
   avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
-  if (!camBegin()) avclLog("камера не запустилась: %s", camError().c_str());
   avclSendJson(AVCL_INFO, infoJson());
+  xTaskCreatePinnedToCore(cameraTask, "camera", 8192, nullptr, 5, nullptr, 1);
 }
 
 void loop() {

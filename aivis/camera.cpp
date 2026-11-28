@@ -10,6 +10,9 @@
 #include "avcl.h"
 #include "driver/i2c_master.h"
 #include "driver/jpeg_encode.h"
+#include "esp_heap_caps.h"
+#include "esp_ldo_regulator.h"
+#include "esp_memory_utils.h"
 #include "linux/videodev2.h"
 
 // ESP_Video keeps the V4L2 file descriptor private and has no "query control range"; we need both for exposure
@@ -18,6 +21,22 @@
 #include <ESP_Video.h>
 #undef private
 
+// The core's sensor search (esp_video_init) walks a list fixed when the core was built: 25 Espressif sensors, NOT
+// the IMX708 add-on driver (mushbraindave/esp_cam_sensor_imx), although that driver is compiled in. Found 28.11:
+// the search never tried address 0x1A and took 31 s (two Arducam drivers time out on the focus motor at 0x0C).
+// So we detect the IMX708 ourselves and create the CSI video device with esp_video's own (internal) function,
+// the same steps esp_video_init does after a successful detection (esp-video-components, esp_video_init.c).
+extern "C" {
+#include "esp_cam_sensor.h"
+#include "esp_sccb_i2c.h"
+#include "esp_video_init.h"
+#include "imx708.h"
+typedef struct esp_video_csi_device_config {
+  bool dont_init_ldo;
+} esp_video_csi_device_config_t;  // private_include/esp_video_device_internal.h (esp_video 2.6.0)
+esp_err_t esp_video_create_csi_video_device(esp_cam_sensor_device_t *cam_dev, const esp_video_csi_device_config_t *config);
+}
+
 static const int SCCB_SCL = 8, SCCB_SDA = 7;  // camera I2C (board pull-ups 2.2 kOhm)
 static const uint8_t DW9807_ADDR = 0x0C;      // focus motor of Camera Module 3
 static const int MAX_EXPOSURE_US = 10000;     // shorter = sharper in a hand / on the head; gain makes up the rest
@@ -25,7 +44,6 @@ static const float TARGET_P90 = 200.0f;       // white paper in the centre of th
 
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_vcm;
-static ESPVideoClass s_video;
 static ESPVideoCaptureDevClass s_cap;
 static ESPVideoBufferClass s_buf;
 static jpeg_encoder_handle_t s_jpeg;
@@ -64,13 +82,19 @@ static bool ctlQuery(uint32_t id, struct v4l2_query_ext_ctrl &q) {
   return s_cap.fd >= 0 && ioctl(s_cap.fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0;
 }
 
+// The IMX708 driver takes exposure in sensor lines (V4L2_CID_EXPOSURE, 4..2624 step 2, 28.11); one line lasts
+// frame period / frame length, measured at start (s_lineUs).
+static float s_lineUs = 13.3f;
+
 bool camSetExposureUs(int us) {
   struct v4l2_query_ext_ctrl q;
-  int v = (us + 50) / 100;  // V4L2_CID_EXPOSURE_ABSOLUTE is in 100 us units
-  if (ctlQuery(V4L2_CID_EXPOSURE_ABSOLUTE, q)) v = constrain(v, (int)q.minimum, (int)q.maximum);
-  if (v < 1) v = 1;
-  if (!ctlSet(V4L2_CID_CAMERA_CLASS, V4L2_CID_EXPOSURE_ABSOLUTE, v)) return false;
-  s_expUs = v * 100;
+  int lines = (int)lroundf((float)us / s_lineUs);
+  if (ctlQuery(V4L2_CID_EXPOSURE, q)) {
+    lines = constrain(lines, (int)q.minimum, (int)q.maximum);
+    if (q.step > 1) lines -= (lines - (int)q.minimum) % (int)q.step;
+  }
+  if (!ctlSet(V4L2_CID_USER_CLASS, V4L2_CID_EXPOSURE, lines)) return false;
+  s_expUs = (int)lroundf(lines * s_lineUs);
   return true;
 }
 
@@ -314,6 +338,7 @@ bool camSetControl(const String &name, const String &value, String &msg) {
 }
 
 String camSensorJson() {
+  if (!s_ready && s_err == "не запускалась") return "{\"name\":\"запускается…\"}";
   if (!s_ready) return String("{\"name\":\"ошибка\",\"error\":\"") + jsonEscape(s_err) + "\"}";
   return String("{\"name\":\"IMX708\",\"pid\":\"0x0708\",\"iface\":\"MIPI-CSI 2 lane\",\"capture\":[") + camWidth() + "," +
          camHeight() + "],\"lens\":\"Camera Module 3\",\"hfov_deg\":56.8,\"focus_motor\":" + (s_vcm ? "true" : "false") +
@@ -336,21 +361,120 @@ bool camBegin() {
     s_err = "шина I2C камеры не создалась";
     return false;
   }
-  ESPVideoCamConfigClass cam;
-  if (!cam.begin(s_bus)) {
-    s_err = "SCCB камеры не настроился";
+  // MIPI PHY supply: on-chip LDO channel 3 at 2.5 V, power-cycled as in the ESP-IDF firmware (camera_bringup.c):
+  // after a reset without unplugging, the sensor kept its old state and did not answer
+  static esp_ldo_channel_handle_t ldo;
+  esp_ldo_channel_config_t lc = {};
+  lc.chan_id = 3;
+  lc.voltage_mv = 2500;
+  if (esp_ldo_acquire_channel(&lc, &ldo) == ESP_OK) {
+    esp_ldo_release_channel(ldo);
+    delay(2000);
+    if (esp_ldo_acquire_channel(&lc, &ldo) != ESP_OK) avclLog("камера: LDO3 не включился");
+    delay(1000);
+  } else {
+    avclLog("камера: LDO3 занят или недоступен");
+  }
+  {  // who answers on the camera bus: 0x1A IMX708, 0x0C focus motor, 0x50 module EEPROM, 0x36 OV5647
+    String who;
+    for (uint8_t a : {0x1A, 0x0C, 0x50, 0x36, 0x10})
+      if (i2c_master_probe(s_bus, a, 50) == ESP_OK) who += String(" 0x") + String(a, HEX);
+    avclLog("камера: на шине отвечают:%s", who.length() ? who.c_str() : " никто");
+  }
+  uint32_t t0 = millis();
+  {  // 1. the ISP video device only (no sensor search)
+    esp_video_init_csi_config_t csi = {};
+    csi.sccb_config.init_sccb = false;
+    csi.sccb_config.i2c_handle = s_bus;
+    csi.sccb_config.freq = 100000;
+    csi.reset_pin = GPIO_NUM_NC;
+    csi.pwdn_pin = GPIO_NUM_NC;
+    csi.dont_init_ldo = true;  // LDO3 is ours (above)
+    esp_video_init_config_t vc = {};
+    vc.csi = &csi;
+    esp_err_t e = esp_video_init_with_flags(&vc, ESP_VIDEO_INIT_FLAGS_ISP);
+    if (e != ESP_OK) avclLog("камера: ISP не создался: %s", esp_err_to_name(e));
+  }
+  // 2. the IMX708 itself
+  sccb_i2c_config_t sc = {};
+  sc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+  sc.device_address = IMX708_SCCB_ADDR;
+  sc.scl_speed_hz = 100000;
+  esp_sccb_io_handle_t io = nullptr;
+  if (sccb_new_i2c_io(s_bus, &sc, &io) != ESP_OK) {
+    s_err = "SCCB 0x1A не создался";
     return false;
   }
-  ESPVideoCSIConfigClass csi;
-  csi.begin(cam);
-  if (!s_video.begin(csi)) {
-    s_err = "камера не найдена по CSI: проверь шлейф в разъёме J1 «CSI» и его сторону";
+  esp_cam_sensor_config_t scfg = {};
+  scfg.sccb_handle = io;
+  scfg.reset_pin = GPIO_NUM_NC;
+  scfg.pwdn_pin = GPIO_NUM_NC;
+  scfg.sensor_port = ESP_CAM_SENSOR_MIPI_CSI;
+  esp_cam_sensor_device_t *sensor = imx708_detect(&scfg);
+  if (!sensor) {
+    s_err = "IMX708 не ответил на 0x1A: проверь шлейф в J1 «CSI» и его сторону";
     return false;
   }
-  if (!s_cap.begin(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, 3) || !s_cap.setFormat(ESP_VIDEO_FORMAT_RGB565) ||
-      !s_cap.startCapture()) {
-    s_err = "поток кадров не запустился";
+  esp_err_t e = esp_cam_sensor_set_format(sensor, nullptr);  // the driver's default mode (1920x1080 RAW10)
+  if (e != ESP_OK) avclLog("камера: формат по умолчанию не задался: %s", esp_err_to_name(e));
+  // 3. the CSI video device on top of it (/dev/video0)
+  esp_video_csi_device_config_t csiDev = {};
+  csiDev.dont_init_ldo = true;
+  e = esp_video_create_csi_video_device(sensor, &csiDev);
+  avclLog("камера: IMX708 найден за %lu мс, устройство CSI: %s", (unsigned long)(millis() - t0), esp_err_to_name(e));
+  if (e != ESP_OK) {
+    s_err = String("устройство CSI не создалось: ") + esp_err_to_name(e);
     return false;
+  }
+  avclLog("камера: открываю поток");
+  if (!s_cap.begin(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, 3)) {
+    s_err = "устройство камеры не открылось";
+    return false;
+  }
+  if (!s_cap.setFormat(ESP_VIDEO_FORMAT_RGB565)) {  // IMX708 RAW10 -> ISP -> RGB565 LE, 1920x1080 (28.11 VIDIOC_ENUM_FMT)
+    s_err = "камера не дала формат RGB565";
+    return false;
+  }
+  // The CSI controller keeps its state in a block from heap_caps_calloc(MALLOC_CAP_DEFAULT), and the DW-GDMA driver
+  // refuses it unless it is in internal RAM. In this Arduino core MALLOC_CAP_DEFAULT goes to PSRAM first: even 256
+  // bytes landed at 0x48... (28.11: "dw-gdma: user context not in internal RAM"; ESP-IDF 5.4.1 with our sdkconfig
+  // did not do that). So for the moment of the start the free PSRAM is taken, and the start has to use internal RAM.
+  // The frame buffers are already allocated (requestBuffer above). Freed right after.
+  std::vector<void *> held;
+  for (size_t big; (big = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)) >= 64;) {
+    void *b = heap_caps_malloc(big, MALLOC_CAP_SPIRAM);
+    if (!b) break;
+    held.push_back(b);
+  }
+  {  // which controls the IMX708 driver offers (28.11: V4L2_CID_EXPOSURE_ABSOLUTE is not one of them)
+    struct v4l2_query_ext_ctrl q = {};
+    q.id = V4L2_CTRL_FLAG_NEXT_CTRL;
+    for (int k = 0; k < 64 && ioctl(s_cap.fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0; k++) {
+      avclLog("ручка: 0x%08lx \"%s\" тип %lu, %lld..%lld шаг %llu, по умолч. %lld", (unsigned long)q.id, q.name,
+              (unsigned long)q.type, (long long)q.minimum, (long long)q.maximum, (unsigned long long)q.step,
+              (long long)q.default_value);
+      q.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+    }
+  }
+  bool started = s_cap.startCapture();
+  for (void *b : held) heap_caps_free(b);
+  if (!started) {
+    s_err = "поток кадров не запустился (start)";
+    return false;
+  }
+  {  // line duration: frame period (measured) / frame length (driver)
+    uint32_t fl = 0, flMin = 0, flMax = 0;
+    uint32_t t = 0;
+    for (int k = 0; k < 6; k++) {
+      ESPVideoBufferClass b = s_cap.captureBuffer();
+      if (k == 1) t = micros();
+    }
+    float periodUs = (micros() - t) / 5.0f;
+    if (imx708_get_frame_length(&fl, &flMin, &flMax) == ESP_OK && fl > 0 && periodUs > 1000) {
+      s_lineUs = periodUs / (float)fl;
+    }
+    avclLog("камера: кадр %.1f мс (%.1f к/с), длина кадра %lu строк, строка %.2f мкс", periodUs / 1000, 1e6f / periodUs,
+            (unsigned long)fl, s_lineUs);
   }
   // the lens motor on the same bus; without it the lens stays at rest (focused far)
   i2c_device_config_t dc = {};

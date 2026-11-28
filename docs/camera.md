@@ -19,7 +19,7 @@
 |---|---|---|
 | IMX708 в официальном `espressif/esp_cam_sensor` | нет (есть OV5647, SC2336, OV5640, OV2710 и др.) | реестр компонентов Espressif |
 | Сторонний драйвер `mushbraindave/esp_cam_sensor_imx` (IMX708, IMX219) | есть: стрим, ISP, автофокус, H.264. Автор тестировал **только** на Waveshare ESP32-P4-WIFI6, ESP-IDF 5.4 | страница компонента |
-| Этот драйвер в Arduino-ядре проекта | **да**: v0.4.0, `CONFIG_CAMERA_IMX708=y`, автоопределение по MIPI, режим по умолчанию 1920×1080 RAW10, 28 fps | поиск по `~/.platformio/packages/framework-arduinoespressif32-libs/esp32p4_es` |
+| Этот драйвер в Arduino-ядре проекта | **да**: v0.4.0, `CONFIG_CAMERA_IMX708=y`, режим по умолчанию 1920×1080 RAW10. **Поправка 28.11 (проверено на плате):** автоопределение его не находит — список камер `esp_video_init` собран без него; прошивка AIVIS ищет IMX708 сама (`aivis/camera.cpp`, docs/aivis.md) | поиск по `~/.platformio/packages/framework-arduinoespressif32-libs/esp32p4_es` |
 | Настройки ISP для IMX708 (AE/AWB) в Arduino-сборке | **нет** (есть только для OV5647, SC2336, OV2710, OS02N10, IMX500 и др.) | `strings` по библиотекам |
 | Автофокус (мотор DW9807) в Arduino-сборке | **выключен** (`CONFIG_CAM_MOTOR_DW9807 is not set`), объектив в положении покоя | sdkconfig ядра |
 
