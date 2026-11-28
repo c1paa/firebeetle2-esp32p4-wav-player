@@ -14,3 +14,6 @@ compile_commands.json
 *.mp4
 audio_src/
 !data/test.wav
+
+# Пароли Wi-Fi и прочие секреты
+include/secrets.h
