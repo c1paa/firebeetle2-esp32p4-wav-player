@@ -3,6 +3,7 @@
 #include <stdarg.h>
 
 #include "esp_log.h"
+#include "hal/usb_serial_jtag_ll.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -47,13 +48,32 @@ void avclSendFrame(AvclType type, const String &metaJson, const uint8_t *image, 
   avclSend(type, ml, 2, metaJson.c_str(), metaJson.length(), image, n);
 }
 
+// Log lines never go to USB from the place they were written: a log raised inside the USB driver or by a task
+// already in the middle of a packet would wait for itself (28.11: with the host sending "hello" every 0.7 s the
+// board stopped answering). They go to a queue (dropped when full, never blocking the writer) and a task sends them.
+struct LogMsg {
+  uint16_t n;
+  char s[238];
+};
+static QueueHandle_t s_logq;
+
 static void logLine(const char *s, size_t n) {
   while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
-  if (n) avclSend(AVCL_LOG, s, n);
+  if (!n || !s_logq) return;
+  LogMsg m;
+  m.n = n < sizeof m.s ? n : sizeof m.s;
+  memcpy(m.s, s, m.n);
+  xQueueSend(s_logq, &m, 0);
+}
+
+static void logTask(void *) {
+  LogMsg m;
+  for (;;)
+    if (xQueueReceive(s_logq, &m, portMAX_DELAY) == pdTRUE) avclSend(AVCL_LOG, m.s, m.n);
 }
 
 void avclLog(const char *fmt, ...) {
-  char buf[256];
+  char buf[238];
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(buf, sizeof buf, fmt, ap);
@@ -61,9 +81,8 @@ void avclLog(const char *fmt, ...) {
   if (n > 0) logLine(buf, n < (int)sizeof buf ? n : sizeof buf - 1);
 }
 
-// ESP-IDF / Arduino-core logs as LOG packets: plain text in the middle of a binary FRAME would break it
 static int logHook(const char *fmt, va_list ap) {
-  char buf[256];
+  char buf[238];
   int n = vsnprintf(buf, sizeof buf, fmt, ap);
   if (n > 0) logLine(buf, n < (int)sizeof buf ? n : sizeof buf - 1);
   return n;
@@ -83,20 +102,38 @@ void avclReply(const String &cmd, bool ok, const String &msg, const String &id) 
 // in its own task for the same reason.
 static QueueHandle_t s_lines;
 
+static void feed(String &buf, char ch) {
+  if (ch == '\n' || ch == '\r') {
+    if (buf.length()) {
+      String *l = new String(buf);
+      if (xQueueSend(s_lines, &l, 0) != pdTRUE) delete l;  // a flood: drop, never block the reader
+      buf = "";
+    }
+  } else if (buf.length() < 1024) {
+    buf += ch;
+  }
+}
+
 static void rxTask(void *) {
   String buf;
+  uint32_t stuckSince = 0;
   for (;;) {
-    while (Serial.available()) {
-      char ch = (char)Serial.read();
-      if (ch == '\n' || ch == '\r') {
-        if (buf.length()) {
-          String *l = new String(buf);
-          if (xQueueSend(s_lines, &l, 0) != pdTRUE) delete l;  // a flood: drop, never block the reader
-          buf = "";
-        }
-      } else if (buf.length() < 1024) {
-        buf += ch;
+    while (Serial.available()) feed(buf, (char)Serial.read());
+    // Bytes the host sent before the Arduino USB driver started (the board resets when a host opens the port, and
+    // Camera Lab says "hello" right away) stay in the 64-byte USB FIFO: the driver clears the pending interrupt flags
+    // at start, so nobody reads them, the FIFO stays full and the host can never send again (28.11: no command was
+    // ever answered with Camera Lab; with a late first command everything worked). If the FIFO holds data the
+    // driver does not take for 50 ms, read it here.
+    if (usb_serial_jtag_ll_rxfifo_data_available()) {
+      if (!stuckSince) stuckSince = millis();
+      if (millis() - stuckSince > 50) {
+        uint8_t b[64];
+        int n = usb_serial_jtag_ll_read_rxfifo(b, sizeof b);
+        for (int i = 0; i < n; i++) feed(buf, (char)b[i]);
+        stuckSince = 0;
       }
+    } else {
+      stuckSince = 0;
     }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
@@ -142,6 +179,8 @@ void avclBegin() {
   // A host that reads slowly must still get whole packets (a cut JPEG fails its CRC); with nobody reading, a
   // write gives up after 100 ms instead of blocking. Frames are only sent when a host asked (credit / snap).
   Serial.setTxTimeoutMs(100);
+  s_logq = xQueueCreate(48, sizeof(LogMsg));
+  xTaskCreatePinnedToCore(logTask, "avcl_log", 4096, nullptr, 3, nullptr, 0);
   esp_log_set_vprintf(logHook);
   s_lines = xQueueCreate(32, sizeof(String *));
   xTaskCreatePinnedToCore(rxTask, "avcl_rx", 4096, nullptr, 6, nullptr, 0);
