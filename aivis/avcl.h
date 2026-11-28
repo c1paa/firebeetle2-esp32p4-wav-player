@@ -25,4 +25,7 @@ void avclSendFrame(AvclType type, const String &metaJson, const uint8_t *image, 
 void avclLog(const char *fmt, ...);                 // a LOG packet (printf style)
 void avclReply(const String &cmd, bool ok, const String &msg, const String &id);
 bool avclReadLine(String &line);                    // one command line from the host, if complete
+// a handler called by the reading task for every line before it is queued; true = handled (not queued)
+typedef bool (*AvclFastHandler)(const String &line);
+void avclSetFastHandler(AvclFastHandler h);
 String jsonEscape(const String &s);

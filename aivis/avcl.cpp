@@ -101,10 +101,19 @@ void avclReply(const String &cmd, bool ok, const String &msg, const String &id) 
 // and our frame writes time out - a deadlock (28.11, Camera Lab: "Write timeout"). The ESP-IDF firmware read USB
 // in its own task for the same reason.
 static QueueHandle_t s_lines;
+static AvclFastHandler s_fast;
+
+void avclSetFastHandler(AvclFastHandler h) { s_fast = h; }
 
 static void feed(String &buf, char ch) {
   if (ch == '\n' || ch == '\r') {
     if (buf.length()) {
+      // speech: ~180 lines a second; the main loop is busy for 0.2 s with every preview JPEG, the queue would
+      // overflow and the voice would stutter. Such lines are handled right here, in their order.
+      if (s_fast && s_fast(buf)) {
+        buf = "";
+        return;
+      }
       String *l = new String(buf);
       if (xQueueSend(s_lines, &l, 0) != pdTRUE) delete l;  // a flood: drop, never block the reader
       buf = "";
@@ -118,13 +127,23 @@ static void rxTask(void *) {
   String buf;
   uint32_t stuckSince = 0;
   for (;;) {
-    while (Serial.available()) feed(buf, (char)Serial.read());
+    bool got = false;
+    while (Serial.available()) {
+      feed(buf, (char)Serial.read());
+      got = true;
+    }
     // Bytes the host sent before the Arduino USB driver started (the board resets when a host opens the port, and
     // Camera Lab says "hello" right away) stay in the 64-byte USB FIFO: the driver clears the pending interrupt flags
     // at start, so nobody reads them, the FIFO stays full and the host can never send again (28.11: no command was
     // ever answered with Camera Lab; with a late first command everything worked). If the FIFO holds data the
-    // driver does not take for 50 ms, read it here.
-    if (usb_serial_jtag_ll_rxfifo_data_available()) {
+    // driver does not take for 50 ms, read it here. Only until the driver has delivered its first byte: after that it
+    // reads by itself, and taking bytes from the FIFO behind its back loses and reorders them (28.11: lines of speech
+    // glued together when this ran during the ~43 KB/s speech stream).
+    static bool driverAlive = false;
+    if (got) driverAlive = true;
+    if (got || driverAlive) {
+      stuckSince = 0;
+    } else if (usb_serial_jtag_ll_rxfifo_data_available()) {
       if (!stuckSince) stuckSince = millis();
       if (millis() - stuckSince > 50) {
         uint8_t b[64];
@@ -135,7 +154,7 @@ static void rxTask(void *) {
     } else {
       stuckSince = 0;
     }
-    vTaskDelay(pdMS_TO_TICKS(2));
+    if (!got) vTaskDelay(pdMS_TO_TICKS(2));  // while data comes, read on without a pause
   }
 }
 
@@ -174,7 +193,10 @@ void avclBegin() {
   }
   s_lock = xSemaphoreCreateRecursiveMutex();
   Serial.setTxBufferSize(16384);  // a 300 KB JPEG goes out in pieces; bigger buffer, fewer stalls
-  Serial.setRxBufferSize(4096);
+  // The driver's interrupt drops every byte that does not fit (USB gives it no way to wait): the host sends the
+  // first 1.5 s of speech (~65 KB of text) at once, faster than the reading task takes it byte by byte (28.11: with
+  // 8 KB, lines of speech were lost and glued together). 32 KB of internal RAM.
+  Serial.setRxBufferSize(32768);
   Serial.begin(115200);           // USB-Serial-JTAG: the speed setting does not matter
   // A host that reads slowly must still get whole packets (a cut JPEG fails its CRC); with nobody reading, a
   // write gives up after 100 ms instead of blocking. Frames are only sent when a host asked (credit / snap).

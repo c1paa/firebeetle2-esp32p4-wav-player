@@ -51,7 +51,9 @@ static uint8_t *s_jpg;
 static size_t s_jpgCap;
 static bool s_ready;
 static String s_err = "не запускалась";
-static bool s_swap;  // RGB565 byte order of the frame (control "rgb_swap", for the JPEG and the statistics)
+static bool s_rot180;  // control "rotate180": camera mounted upside down (sensor V+H flip), kept in flash
+static bool s_swap;
+static bool s_turned;  // the current frame is already turned by 180 degrees  // RGB565 byte order of the frame (control "rgb_swap", for the JPEG and the statistics)
 static int s_jpegQ = 92;
 static int s_expUs = 10000, s_focus = 512, s_lastGood = -1;
 static float s_gain = 1.0f;
@@ -128,6 +130,23 @@ bool camSetGain(float g) {
   return true;
 }
 
+// Upside-down camera: the frame is turned in memory (a 180-degree turn = the pixel array reversed), not with the
+// sensor's flip bits: flipping the IMX708 changes its Bayer order and the ISP does not follow (28.11: green -> teal).
+static void rotate180(uint8_t *data, uint32_t w, uint32_t h) {
+  uint16_t *a = (uint16_t *)data, *b = a + (size_t)w * h - 1;
+  while (a < b) {
+    uint16_t t = *a;
+    *a++ = *b;
+    *b-- = t;
+  }
+}
+
+static bool applyRotation() {  // the sensor itself stays unflipped
+  ctlSet(V4L2_CID_USER_CLASS, V4L2_CID_VFLIP, 0);
+  ctlSet(V4L2_CID_USER_CLASS, V4L2_CID_HFLIP, 0);
+  return true;
+}
+
 int camExposureUs() { return s_expUs; }
 float camGain() { return s_gain; }
 int camFocus() { return s_focus; }
@@ -154,6 +173,7 @@ bool camGrab(uint32_t timeoutMs) {
   (void)timeoutMs;  // captureBuffer() blocks until the next frame (~36 ms at 28 fps)
   s_buf = ESPVideoBufferClass();  // the previous frame goes back to the driver first
   s_buf = s_cap.captureBuffer();
+  s_turned = false;  // turned only when it goes out (camJpeg): sharpness and brightness do not care
   return s_buf.valid();
 }
 
@@ -211,6 +231,10 @@ float camSharpness() {
 bool camJpeg(int quality, const uint8_t **data, size_t *size, uint32_t *ms) {
   if (!s_buf.valid() || !s_jpeg) return false;
   uint32_t t0 = millis();
+  if (s_rot180 && !s_turned) {  // 28.11: turning every frame made the focus search 8.6 s instead of 2.4 s
+    rotate180(s_buf.data(), camWidth(), camHeight());
+    s_turned = true;
+  }
   jpeg_encode_cfg_t cfg = {};
   cfg.width = camWidth();
   cfg.height = camHeight();
@@ -314,13 +338,15 @@ String camControlsJson() {
          "\"max\":1023,\"step\":1,\"value\":" + s_focus + "}," +
          "{\"name\":\"jpeg_q\",\"group\":\"Вывод\",\"label\":\"Качество JPEG снимка\",\"type\":\"int\",\"min\":10,"
          "\"max\":100,\"step\":1,\"value\":" + s_jpegQ + "}," +
+         "{\"name\":\"rotate180\",\"group\":\"Вывод\",\"label\":\"Камера стоит вверх ногами: перевернуть кадр\","
+         "\"type\":\"bool\",\"value\":" + (s_rot180 ? "true" : "false") + "}," +
          "{\"name\":\"rgb_swap\",\"group\":\"Вывод\",\"label\":\"Поменять байты RGB565 (если цвета/яркость странные)\","
          "\"type\":\"bool\",\"value\":" + (s_swap ? "true" : "false") + "}]";
 }
 
 String camStateJson() {
   return String("{\"exposure_us\":") + s_expUs + ",\"gain\":" + String(s_gain, 2) + ",\"focus\":" + s_focus +
-         ",\"jpeg_q\":" + s_jpegQ + ",\"rgb_swap\":" + (s_swap ? "true" : "false") + "}";
+         ",\"jpeg_q\":" + s_jpegQ + ",\"rgb_swap\":" + (s_swap ? "true" : "false") + ",\"rotate180\":" + (s_rot180 ? "true" : "false") + "}";
 }
 
 int camJpegQuality() { return s_jpegQ; }
@@ -332,6 +358,11 @@ bool camSetControl(const String &name, const String &value, String &msg) {
   else if (name == "focus") ok = camSetFocus(value.toInt());
   else if (name == "jpeg_q") { s_jpegQ = constrain(value.toInt(), 10, 100); ok = true; }
   else if (name == "rgb_swap") { s_swap = value == "1" || value == "true" || value == "on"; ok = true; }
+  else if (name == "rotate180") {
+    s_rot180 = value == "1" || value == "true" || value == "on";
+    ok = applyRotation();
+    s_prefs.putBool("rot180", s_rot180);
+  }
   else { msg = "нет такого параметра " + name; return false; }
   msg = ok ? name + " = " + value : "не получилось: " + name;
   return ok;
@@ -350,6 +381,7 @@ String camSensorJson() {
 bool camBegin() {
   s_prefs.begin("aivis", false);
   s_lastGood = s_prefs.getInt("af_last", -1);
+  s_rot180 = s_prefs.getBool("rot180", false);
   i2c_master_bus_config_t bc = {};
   bc.i2c_port = I2C_NUM_0;
   bc.sda_io_num = (gpio_num_t)SCCB_SDA;
@@ -501,6 +533,7 @@ bool camBegin() {
   s_err = "";
   camSetExposureUs(s_expUs);
   camSetGain(s_gain);
+  if (s_rot180) applyRotation();
   camGrab();
   avclLog("камера: %ux%u RGB565, выдержка %d мкс, усиление %.2f, линза %d", (unsigned)camWidth(),
           (unsigned)camHeight(), s_expUs, s_gain, s_focus);

@@ -1,17 +1,19 @@
-// AIVIS glasses firmware for FireBeetle 2 ESP32-P4 (Arduino / PlatformIO), stage 1: the camera.
+// AIVIS glasses firmware for FireBeetle 2 ESP32-P4 (Arduino / PlatformIO): the camera (stage 1) and the speaker
+// (stage 3: the host synthesises speech, the board plays it).
 // The board takes pictures (own exposure and focus, hardware JPEG) and talks to the host in the AVCL protocol of
 // the AIVIS project, so the host side (Camera Lab: preview, reading, speech) works with it unchanged.
-// Stage 2 adds Wi-Fi (the same packets over TCP), stage 3 the speaker (speech from the host) and the button.
+// Stage 2 adds Wi-Fi (the same packets over TCP); the button comes with stage 3.
 //   build / flash:  pio run -e aivis -t upload        docs: docs/aivis.md
 #include <Arduino.h>
 
+#include "audio.h"
 #include "avcl.h"
 #include "camera.h"
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 
-static const char *FW = "aivis-arduino-p4 0.1.0";
+static const char *FW = "aivis-arduino-p4 0.2.0";
 static bool s_stream = false;  // preview allowed by the host ("stream on")
 static int s_credits = 0;      // preview frames the host still accepts ("credit N", at most 8 in stock)
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
@@ -29,8 +31,13 @@ static String infoJson() {
   String controls = camControlsJson();
   controls = String("[{\"name\":\"ae\",\"group\":\"Экспозиция\",\"label\":\"Экспозиция: auto — по бумаге в центре\","
                     "\"type\":\"enum\",\"options\":[\"auto\",\"manual\"],\"value\":\"") +
-             (s_aeAuto ? "auto" : "manual") + "\"}," + controls.substring(1);
+             (s_aeAuto ? "auto" : "manual") + "\"}," +
+             "{\"name\":\"volume\",\"group\":\"Звук\",\"label\":\"Громкость динамика, % (MAX98357A на 3.3 В: не "
+             "больше ~0.8 Вт)\",\"type\":\"int\",\"min\":0,\"max\":100,\"step\":5,\"value\":" + audioVolume() + "}," +
+             controls.substring(1);
+  // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
   String feats = camReady() ? "\"snap\",\"burst\",\"focus_scan\"" : "";
+  if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   return String("{\"proto\":1,\"fw\":\"") + FW + "\",\"build\":\"" __DATE__ " " __TIME__ "\"," +
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
@@ -41,7 +48,7 @@ static String infoJson() {
 
 static String stateJson() {
   String s = camStateJson();
-  return String("{\"ae\":\"") + (s_aeAuto ? "auto" : "manual") + "\"," + s.substring(1);
+  return String("{\"ae\":\"") + (s_aeAuto ? "auto" : "manual") + "\",\"volume\":" + audioVolume() + "," + s.substring(1);
 }
 
 static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
@@ -135,7 +142,11 @@ static void command(String line) {
     value.trim();
     String msg;
     bool ok;
-    if (name == "ae") {
+    if (name == "volume") {
+      audioSetVolume(value.toInt());
+      ok = true;
+      msg = String("громкость ") + audioVolume() + " %";
+    } else if (name == "ae") {
       s_aeAuto = value != "manual";
       ok = true;
       msg = String("ae = ") + (s_aeAuto ? "auto" : "manual");
@@ -145,6 +156,10 @@ static void command(String line) {
     }
     avclReply(cmd, ok, msg, id);
     avclSendJson(AVCL_STATE, stateJson());
+  } else if (cmd == "tone") {
+    String err, msg;
+    audioCommand(cmd, args.c_str(), err, msg);
+    avclReply(cmd, !err.length(), err.length() ? err : msg, id);
   } else if (cmd == "ping") {
     String j = String("{\"cmd\":\"ping\",\"ok\":true,\"msg\":\"pong\",\"t_ms\":") + millis() +
                ",\"tier\":\"active\",\"cam\":\"" + (camReady() ? "ready" : "failed") + "\",\"wifi\":\"off\"";
@@ -168,8 +183,33 @@ static void cameraTask(void *) {
   vTaskDelete(nullptr);
 }
 
+// Speech lines, straight from the USB reading task (not through the main loop, which is busy with preview frames).
+// pcm_stop goes the same way: it must stay in order with the pcm lines of the next phrase.
+static bool fastLine(const String &line) {
+  if (line.startsWith("pcm ")) {
+    String err, msg;
+    audioCommand("pcm", line.c_str() + 4, err, msg);
+    static uint32_t lastErr, bad;
+    if (err.length()) bad++;
+    if (err.length() && millis() - lastErr > 1000) {  // at most one complaint a second, not 180
+      lastErr = millis();
+      avclLog("звук: %s (плохих строк %u; длина %u, начало \"%.24s\", конец \"%s\")", err.c_str(), bad,
+              line.length(), line.c_str(), line.c_str() + (line.length() > 12 ? line.length() - 12 : 0));
+    }
+    return true;
+  }
+  if (line == "pcm_stop") {
+    audioStop();
+    avclReply("pcm_stop", true, "очередь звука сброшена", "");
+    return true;
+  }
+  return false;
+}
+
 void setup() {
   avclBegin();
+  audioBegin();
+  avclSetFastHandler(fastLine);
   esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
   delay(300);
   avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
