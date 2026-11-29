@@ -21,7 +21,7 @@
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.9.3"
+#define FW_VERSION "aivis-arduino-p4 0.9.5"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.

@@ -31,7 +31,9 @@
 extern "C" {
 #include "esp_cam_sensor.h"
 #include "esp_sccb_i2c.h"
+#include "esp_video_device.h"
 #include "esp_video_init.h"
+#include "esp_video_isp_ioctl.h"
 #include "imx708.h"
 typedef struct esp_video_csi_device_config {
   bool dont_init_ldo;
@@ -61,6 +63,7 @@ static int s_expUs = 10000, s_focus = 512, s_lastGood = -1;
 static float s_gain = 1.0f;
 static AfResult s_af = {-1, 0, 0, 0, "none"};
 static Preferences s_prefs;
+static void applyWb();  // white balance and black level (below); again after every stream restart
 
 bool camReady() { return s_ready; }
 const String &camError() { return s_err; }
@@ -195,6 +198,7 @@ static bool startStream() {
   }
   bool ok = s_cap.startCapture();
   for (void *b : held) heap_caps_free(b);
+  if (ok) applyWb();
   if (!ok) {
     s_ready = false;
     s_err = "поток кадров не перезапустился после записи во флеш";
@@ -340,7 +344,10 @@ static bool s_aeMaxed;  // the last step could not brighten any more (longest ex
 
 bool camExposureMaxed() { return s_aeMaxed; }
 
+static void awbStep();
+
 bool camAutoExposureStep() {
+  awbStep();
   float p90 = camZoneP90();
   if (p90 < 0) return false;
   s_aeMaxed = false;
@@ -361,6 +368,115 @@ bool camAutoExposureStep() {
     return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------- white balance and black level (29.11)
+// Without them the picture was green (29.11, a snapshot: G/R 1.30, G/B 3.10 on the brightest tenth): the Arduino
+// build runs no IPA for the IMX708. The core's libraries are built for chip revision >= 3.01 (sdkconfig
+// CONFIG_ESP32P4_REV_MIN_FULL 301), so esp_video sends white balance to the v3 hardware gains (WBG), which our v1.3
+// does not have, and has lens-shading tables (LSC, how our ESP-IDF firmware did WB) switched off: 0x106 "not
+// supported" (tried in 0.9.4). What works on v1.3 through esp_video's stock controls:
+//  * WB = gains on the diagonal of the colour matrix (CCM). A highlight that clipped green in RAW may turn a bit
+//    pink; auto exposure keeps paper below clipping (p90 200 of 255);
+//  * black level: the sensor's pedestal (IMX708: 64 of 1023 = 16 of 255) is multiplied by those gains, so each
+//    channel gets its own gamma curve that starts at 16 x its gain (else shadows turn purple);
+//  * auto WB by the bright, unclipped pixels of the centre zone (where the page is: paper is white), a damped step
+//    with every exposure step.
+static int s_ispFd = -1;
+static bool s_awb = true, s_gammaExt = true;
+static float s_wbR = 1.4f, s_wbB = 2.6f;  // start near this room's light (29.11); auto WB takes it from there
+static int s_blc = 16;
+
+static bool ispSet(uint32_t id, const void *p, size_t n) {
+  if (s_ispFd < 0) return false;
+  struct v4l2_ext_control c = {};
+  c.id = id;
+  c.size = n;
+  c.p_u8 = (uint8_t *)p;
+  struct v4l2_ext_controls cs = {};
+  cs.ctrl_class = V4L2_CID_USER_CLASS;
+  cs.count = 1;
+  cs.controls = &c;
+  return ioctl(s_ispFd, VIDIOC_S_EXT_CTRLS, &cs) == 0;
+}
+
+// a straight line from (black, 0) to (255, 255); x steps must be powers of two (esp_video_isp_gamma_t)
+static void blackCurve(esp_video_isp_gamma_point_t *pt, float black) {
+  static const uint8_t X[ISP_GAMMA_CURVE_POINTS_NUM] = {4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 255};
+  black = constrain(black, 0.0f, 128.0f);
+  for (int i = 0; i < ISP_GAMMA_CURVE_POINTS_NUM; i++) {
+    float v = (X[i] - black) * 255.0f / (255.0f - black);
+    pt[i].x = X[i];
+    pt[i].y = (uint8_t)constrain(v + 0.5f, 0.0f, 255.0f);
+  }
+}
+
+static void applyWb() {
+  if (s_ispFd < 0) return;
+  s_wbR = constrain(s_wbR, 0.5f, 3.9f);  // the CCM takes (-4, 4)
+  s_wbB = constrain(s_wbB, 0.5f, 3.9f);
+  esp_video_isp_ccm_t m = {};
+  m.enable = true;
+  m.matrix[0][0] = s_wbR;
+  m.matrix[1][1] = 1.0f;
+  m.matrix[2][2] = s_wbB;
+  static bool told;
+  if (!ispSet(V4L2_CID_USER_ESP_ISP_CCM, &m, sizeof m) && !told) {
+    told = true;
+    avclLog("камера: баланс белого (CCM) не принят ISP");
+  }
+  if (s_gammaExt) {
+    esp_video_isp_gamma_ext_t g = {};
+    g.enable = true;
+    g.flags = ESP_VIDEO_ISP_GAMMA_EXT_FLAG_RED | ESP_VIDEO_ISP_GAMMA_EXT_FLAG_GREEN | ESP_VIDEO_ISP_GAMMA_EXT_FLAG_BLUE;
+    blackCurve(g.red_points, s_blc * s_wbR);
+    blackCurve(g.green_points, s_blc);
+    blackCurve(g.blue_points, s_blc * s_wbB);
+    if (ispSet(V4L2_CID_USER_ESP_ISP_GAMMA_EXT, &g, sizeof g)) return;
+    s_gammaExt = false;
+    avclLog("камера: гамма по каналам не принята — уровень чёрного общий");
+  }
+  esp_video_isp_gamma_t g = {};
+  g.enable = true;
+  blackCurve(g.points, s_blc);
+  ispSet(V4L2_CID_USER_ESP_ISP_GAMMA, &g, sizeof g);
+}
+
+static inline void rgbAt(const uint8_t *px, int &r, int &g, int &b) {
+  uint16_t v = s_swap ? (uint16_t)(px[0] << 8 | px[1]) : (uint16_t)(px[1] << 8 | px[0]);
+  r = ((v >> 11) & 0x1F) * 255 / 31;
+  g = ((v >> 5) & 0x3F) * 255 / 63;
+  b = (v & 0x1F) * 255 / 31;
+}
+
+static void awbStep() {
+  if (!s_awb || !s_buf.valid() || s_ispFd < 0) return;
+  uint32_t x0, x1, y0, y1, w = camWidth();
+  zone(x0, x1, y0, y1);
+  const uint8_t *p = s_buf.data();
+  uint32_t hist[256] = {0}, n = 0;
+  for (uint32_t y = y0; y < y1; y += 8)
+    for (uint32_t x = x0; x < x1; x += 8) {
+      hist[green(p + 2 * (y * w + x))]++;
+      n++;
+    }
+  int p50 = 0;
+  for (uint32_t acc = 0; p50 < 255 && (acc += hist[p50]) < n / 2; p50++) {
+  }
+  uint64_t sr = 0, sg = 0, sb = 0, k = 0;
+  for (uint32_t y = y0; y < y1; y += 8)
+    for (uint32_t x = x0; x < x1; x += 8) {
+      int r, g, b;
+      rgbAt(p + 2 * (y * w + x), r, g, b);
+      if (g < p50 || r > 247 || g > 247 || b > 247) continue;  // the brighter half (paper), nothing clipped
+      sr += r, sg += g, sb += b, k++;
+    }
+  if (k < 50 || sg < k * 30 || !sr || !sb) return;  // too dark or too little to judge
+  float kr = (float)sg / sr, kb = (float)sg / sb;
+  if (fabsf(kr - 1) < 0.02f && fabsf(kb - 1) < 0.02f) return;
+  s_wbR *= powf(kr, 0.7f);  // damped: the next frame shows the result
+  s_wbB *= powf(kb, 0.7f);
+  applyWb();
 }
 
 // ---------------------------------------------------------------- focus search
@@ -475,6 +591,14 @@ String camControlsJson() {
          "\"max\":1023,\"step\":1,\"value\":" + s_focus + "}," +
          "{\"name\":\"jpeg_q\",\"group\":\"Вывод\",\"label\":\"Качество JPEG снимка\",\"type\":\"int\",\"min\":10,"
          "\"max\":100,\"step\":1,\"value\":" + s_jpegQ + "}," +
+         "{\"name\":\"awb\",\"group\":\"Цвет\",\"label\":\"Баланс белого сам (по белой бумаге в центре)\","
+         "\"type\":\"bool\",\"value\":" + (s_awb ? "true" : "false") + "}," +
+         "{\"name\":\"wb_r\",\"group\":\"Цвет\",\"label\":\"Усиление красного (вручную выключает автобаланс)\","
+         "\"type\":\"float\",\"min\":0.5,\"max\":3.99,\"step\":0.01,\"value\":" + String(s_wbR, 2) + "}," +
+         "{\"name\":\"wb_b\",\"group\":\"Цвет\",\"label\":\"Усиление синего (вручную выключает автобаланс)\","
+         "\"type\":\"float\",\"min\":0.5,\"max\":3.99,\"step\":0.01,\"value\":" + String(s_wbB, 2) + "}," +
+         "{\"name\":\"blc\",\"group\":\"Цвет\",\"label\":\"Уровень чёрного датчика, из 255 (IMX708: 16)\","
+         "\"type\":\"int\",\"min\":0,\"max\":48,\"step\":1,\"value\":" + s_blc + "}," +
          "{\"name\":\"rotate180\",\"group\":\"Вывод\",\"label\":\"Камера стоит вверх ногами: перевернуть кадр\","
          "\"type\":\"bool\",\"value\":" + (s_rot180 ? "true" : "false") + "}," +
          "{\"name\":\"rgb_swap\",\"group\":\"Вывод\",\"label\":\"Поменять байты RGB565 (если цвета/яркость странные)\","
@@ -483,7 +607,9 @@ String camControlsJson() {
 
 String camStateJson() {
   return String("{\"exposure_us\":") + s_expUs + ",\"gain\":" + String(s_gain, 2) + ",\"focus\":" + s_focus +
-         ",\"jpeg_q\":" + s_jpegQ + ",\"rgb_swap\":" + (s_swap ? "true" : "false") + ",\"rotate180\":" + (s_rot180 ? "true" : "false") + "}";
+         ",\"jpeg_q\":" + s_jpegQ + ",\"rgb_swap\":" + (s_swap ? "true" : "false") + ",\"rotate180\":" + (s_rot180 ? "true" : "false") +
+         ",\"awb\":" + (s_awb ? "true" : "false") + ",\"wb_r\":" + String(s_wbR, 2) + ",\"wb_b\":" + String(s_wbB, 2) +
+         ",\"blc\":" + s_blc + "}";
 }
 
 int camJpegQuality() { return s_jpegQ; }
@@ -495,6 +621,14 @@ bool camSetControl(const String &name, const String &value, String &msg) {
   else if (name == "focus") ok = camSetFocus(value.toInt());
   else if (name == "jpeg_q") { s_jpegQ = constrain(value.toInt(), 10, 100); ok = true; }
   else if (name == "rgb_swap") { s_swap = value == "1" || value == "true" || value == "on"; ok = true; }
+  else if (name == "awb") { s_awb = value == "1" || value == "true" || value == "on"; ok = true; }
+  else if (name == "wb_r" || name == "wb_b") {
+    (name == "wb_r" ? s_wbR : s_wbB) = value.toFloat();
+    s_awb = false;
+    applyWb();
+    ok = s_ispFd >= 0;
+  }
+  else if (name == "blc") { s_blc = constrain(value.toInt(), 0, 48); applyWb(); ok = s_ispFd >= 0; }
   else if (name == "rotate180") {
     s_rot180 = value == "1" || value == "true" || value == "on";
     ok = applyRotation();
@@ -672,6 +806,9 @@ bool camBegin() {
   camSetExposureUs(s_expUs);
   camSetGain(s_gain);
   if (s_rot180) applyRotation();
+  s_ispFd = open(ESP_VIDEO_ISP1_DEVICE_NAME, O_RDWR);
+  if (s_ispFd < 0) avclLog("камера: ISP не открылся — без баланса белого");
+  applyWb();
   camGrab();
   avclLog("камера: %ux%u RGB565, выдержка %d мкс, усиление %.2f, линза %d", (unsigned)camWidth(),
           (unsigned)camHeight(), s_expUs, s_gain, s_focus);
