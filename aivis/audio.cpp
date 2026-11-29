@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include "avcl.h"
+#include "b64.h"
 #include "camera.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
@@ -210,35 +211,6 @@ void audioStop() {
   xSemaphoreGive(s_lock);
 }
 
-static int b64v(char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+') return 62;
-  if (c == '/') return 63;
-  return -1;
-}
-
-static int b64decode(const char *in, uint8_t *out, size_t cap) {
-  uint32_t acc = 0;
-  int bits = 0;
-  size_t n = 0;
-  for (; *in && *in != '='; in++) {
-    int v = b64v(*in);
-    if (v < 0) {
-      if (*in == ' ' || *in == '\r') continue;
-      return -1;
-    }
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      if (n >= cap) return -1;
-      out[n++] = (uint8_t)(acc >> bits);
-    }
-  }
-  return (int)n;
-}
 
 static void queueTone(int hz, int ms) {
   int total = AUDIO_RATE * ms / 1000, fade = AUDIO_RATE / 200;  // 5 ms ramps: no clicks
@@ -280,7 +252,7 @@ bool audioCommand(const String &cmd, const char *args, String &err, String &msg)
     msg = "очередь звука сброшена";
   } else if (cmd == "pcm") {
     int16_t b[120];  // int16 storage: samples are read as int16 (no unaligned access on the P4)
-    int n = b64decode(args, (uint8_t *)b, sizeof b);
+    int n = b64_decode(args, (uint8_t *)b, sizeof b);
     if (n < 0 || (n & 1)) err = "формат: pcm <base64 16-bit mono 16 kHz>";
     else if (!put(b, n / 2, 200)) err = "очередь звука полна";
   } else {

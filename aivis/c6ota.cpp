@@ -16,6 +16,7 @@
 #include <SHA2Builder.h>
 
 #include "avcl.h"
+#include "b64.h"
 #include "esp32-hal-hosted.h"
 #include "esp_heap_caps.h"
 
@@ -47,32 +48,6 @@ static void drop(const char *why) {
   }
 }
 
-static int b64v(char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+') return 62;
-  if (c == '/') return 63;
-  return -1;
-}
-
-static int b64decode(const char *in, uint8_t *out, size_t cap) {
-  uint32_t acc = 0;
-  int bits = 0;
-  size_t n = 0;
-  for (; *in && *in != '='; in++) {
-    int v = b64v(*in);
-    if (v < 0) return -1;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      if (n >= cap) return -1;
-      out[n++] = (uint8_t)(acc >> bits);
-    }
-  }
-  return (int)n;
-}
 
 static String cstr(const uint8_t *p, size_t n) {
   String s;
@@ -152,7 +127,7 @@ bool c6otaLine(const String &line) {
     int s2 = args.indexOf(' ');
     uint32_t off = (uint32_t)args.substring(0, s2).toInt();
     if (s2 < 0 || off != s_got) return drop("кусок не по порядку"), true;
-    int n = b64decode(args.c_str() + s2 + 1, s_img + s_got, s_size - s_got);
+    int n = b64_decode(args.c_str() + s2 + 1, s_img + s_got, s_size - s_got);
     if (n <= 0) return drop("плохой кусок"), true;
     s_got += n;
     uint32_t pct = (uint64_t)s_got * 100 / s_size;

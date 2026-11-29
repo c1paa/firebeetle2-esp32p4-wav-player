@@ -1,6 +1,7 @@
 #include "ota.h"
 
 #include "avcl.h"
+#include "b64.h"
 #include "camera.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
@@ -47,32 +48,6 @@ static void stop(const char *why) {
   }
 }
 
-static int b64v(char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+') return 62;
-  if (c == '/') return 63;
-  return -1;
-}
-
-static int b64decode(const char *in, uint8_t *out, size_t cap) {
-  uint32_t acc = 0;
-  int bits = 0;
-  size_t n = 0;
-  for (; *in && *in != '='; in++) {
-    int v = b64v(*in);
-    if (v < 0) return -1;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      if (n >= cap) return -1;
-      out[n++] = (uint8_t)(acc >> bits);
-    }
-  }
-  return (int)n;
-}
 
 static bool hex32(const String &s, uint8_t *out) {
   if (s.length() != 64) return false;
@@ -115,7 +90,7 @@ static void doData(const String &args) {
   uint32_t off = (uint32_t)args.substring(0, sp).toInt();
   if (sp < 0 || off != s_written) return stop("кусок не по порядку");
   uint8_t b[PIECE_MAX + 4];
-  int n = b64decode(args.c_str() + sp + 1, b, sizeof b);
+  int n = b64_decode(args.c_str() + sp + 1, b, sizeof b);
   if (n <= 0 || s_written + n > s_size) return stop("плохой кусок");
   esp_err_t e = esp_ota_write(s_h, b, n);
   if (e != ESP_OK) return stop(esp_err_to_name(e));
