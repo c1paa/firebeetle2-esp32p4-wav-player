@@ -18,9 +18,10 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.9.0"
+#define FW_VERSION "aivis-arduino-p4 0.9.3"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
@@ -32,6 +33,24 @@ static inline int chIdx(uint8_t ch) { return ch == AVCL_TCP ? 1 : 0; }
 static bool s_aeAuto = true;   // exposure by the paper in the centre (else the host sets exposure_us / gain)
 static uint32_t s_previewN = 0;
 static volatile bool s_camDone = false;  // the camera task finished (successfully or not)
+
+// why the board started: a watchdog reset left no panic text and no core dump on 29.11 - keep the reason visible
+static const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power_on";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "wdt";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_USB: return "usb";
+    case ESP_RST_JTAG: return "jtag";
+    case ESP_RST_EXT: return "external";
+    default: return "other";
+  }
+}
 
 static String infoJson() {
   esp_chip_info_t chip;
@@ -64,7 +83,7 @@ static String infoJson() {
          "\"board\":{\"id\":\"firebeetle2-esp32p4\",\"name\":\"DFRobot FireBeetle 2 ESP32-P4\"}," +
          "\"chip\":{\"model\":\"ESP32-P4\",\"rev\":\"" + rev + "\",\"cores\":" + chip.cores +
          ",\"flash_mb\":" + (ESP.getFlashChipSize() >> 20) + ",\"psram_mb\":" + (ESP.getPsramSize() >> 20) +
-         ",\"mac\":\"" + macs + "\"}," + "\"link\":{\"type\":\"usb-serial-jtag+tcp\",\"note\":\"Arduino / PlatformIO\"},\"net\":" + netStateJson() + "," +
+         ",\"mac\":\"" + macs + "\",\"reset\":\"" + resetReason() + "\"}," + "\"link\":{\"type\":\"usb-serial-jtag+tcp\",\"note\":\"Arduino / PlatformIO\"},\"net\":" + netStateJson() + "," +
          "\"sensor\":" + camSensorJson() + ",\"controls\":" + controls + ",\"presets\":[],\"features\":[" + feats + "]}";
 }
 
@@ -338,7 +357,7 @@ void setup() {
   buttonBegin([]() -> bool { return s_camDone; });
   esp_log_level_set("*", ESP_LOG_INFO);  // see where the camera start stops (stage 1 diagnostics)
   delay(300);
-  avclLog("%s, собрано %s %s", FW, __DATE__, __TIME__);
+  avclLog("%s, собрано %s %s; причина запуска: %s", FW, __DATE__, __TIME__, resetReason());
   avclSendJson(AVCL_INFO, infoJson());
   xTaskCreatePinnedToCore(cameraTask, "camera", 8192, nullptr, 5, nullptr, 1);
   // Watchdog on the main loop: if the camera driver never returns a frame, loop() would hang for good (the user
@@ -346,10 +365,12 @@ void setup() {
   esp_task_wdt_config_t wdt = {.timeout_ms = 30000, .idle_core_mask = 1, .trigger_panic = true};
   esp_task_wdt_reconfigure(&wdt);
   esp_task_wdt_add(nullptr);
+  camSetLoopTask();
 }
 
 void loop() {
   esp_task_wdt_reset();
+  camService();  // another task wants to write flash: stop the camera stream for it
   String line;
   uint8_t ch;
   while (avclReadLine(line, ch)) command(line, ch);

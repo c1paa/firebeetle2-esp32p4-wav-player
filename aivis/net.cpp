@@ -6,6 +6,7 @@
 
 #include "audio.h"
 #include "avcl.h"
+#include "camera.h"
 #include "lwip/sockets.h"
 
 #define PORT_DEFAULT 8790
@@ -63,6 +64,7 @@ bool netPowerSave() { return s_psAllowed; }
 
 void netSetPowerSave(bool on) {
   s_psAllowed = on;
+  FlashGuard g;  // camera.h: no camera frame during a flash write
   Preferences p;
   p.begin("aivis_net", false);
   p.putBool("ps", on);
@@ -102,6 +104,7 @@ static void loadLastHost() {
 }
 
 static void save() {
+  FlashGuard g;  // camera.h: no camera frame during a flash write
   s_prefs.begin("aivis_net", false);
   s_prefs.putString("ssid", s_ssid);
   s_prefs.putString("pass", s_pass);
@@ -304,6 +307,7 @@ static void netTask(void *) {
     String hp = s_hostIp + ":" + s_hostPort;
     if (hp != s_lastHost) {
       s_lastHost = hp;
+      FlashGuard g;  // camera.h: no camera frame during a flash write
       s_prefs.begin("aivis_net", false);
       s_prefs.putString(lastKey().c_str(), hp);
       s_prefs.end();

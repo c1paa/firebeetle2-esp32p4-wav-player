@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include "avcl.h"
+#include "camera.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
@@ -111,6 +112,7 @@ bool audioBegin() {
     // up to 0.5.0 the volume multiplied the samples (60 % = -4.4 dB): keep the same loudness on the dB scale
     int old = constrain(p.getInt("volume", 60), 1, 100);
     s_volume = constrain((int)lroundf(100.0f * (1.0f + 20.0f * log10f(old / 100.0f) / 30.0f)), VOLUME_MIN, 100);
+    avclLog("звук: старая громкость %d %% (множитель) = %d %% в дБ", old, (int)s_volume);
   }
   s_dsp = p.getBool("dsp", true);
   p.end();
@@ -123,7 +125,9 @@ bool audioBegin() {
   gpio_config(&sd);
   ampOn(false);
 
-  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  // I2S1, not I2S0: on the P4 only I2S0 can receive from a PDM microphone (soc_caps.h: PDM RX lines "On I2S0"),
+  // and the board's own microphone is PDM (mic.cpp, 29.11: ESP_ERR_NOT_SUPPORTED on I2S1). Same pins either way.
+  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
   cc.auto_clear_after_cb = true;  // an underrun plays zeros, not the last buffer again
   if (i2s_new_channel(&cc, &s_tx, nullptr) != ESP_OK) return avclLog("звук: I2S канал не создан"), false;
   i2s_std_config_t sc = {};
@@ -142,7 +146,7 @@ bool audioBegin() {
   if (!s_ring || !s_lock || !s_more) return avclLog("звук: нет памяти под очередь"), false;
   xTaskCreatePinnedToCore(writerTask, "audio", 4096, nullptr, 7, nullptr, 0);
   s_ready = true;
-  avclLog("звук: MAX98357A, I2S0 BCLK 48, LRC 49, DIN 50, SD 52, %d Гц, громкость %d %%, обработка речи %s", AUDIO_RATE,
+  avclLog("звук: MAX98357A, I2S1 BCLK 48, LRC 49, DIN 50, SD 52, %d Гц, громкость %d %%, обработка речи %s", AUDIO_RATE,
           (int)s_volume, s_dsp ? "вкл" : "выкл");
   return true;
 }
@@ -154,6 +158,7 @@ bool audioDsp() { return s_dsp; }
 
 void audioSetVolume(int percent) {
   s_volume = constrain(percent, VOLUME_MIN, 100);
+  FlashGuard g;  // camera.h: no camera frame during a flash write
   Preferences p;
   p.begin("aivis", false);
   p.putInt("vol_db", s_volume);
@@ -162,6 +167,7 @@ void audioSetVolume(int percent) {
 
 void audioSetDsp(bool on) {
   s_dsp = on;
+  FlashGuard g;  // camera.h: no camera frame during a flash write
   Preferences p;
   p.begin("aivis", false);
   p.putBool("dsp", on);

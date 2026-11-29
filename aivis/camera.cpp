@@ -7,6 +7,8 @@
 #include <sys/ioctl.h>
 #include <vector>
 
+#include "esp_task_wdt.h"
+
 #include "avcl.h"
 #include "driver/i2c_master.h"
 #include "driver/jpeg_encode.h"
@@ -168,8 +170,86 @@ bool camSetFocus(int pos) {
 
 // ---------------------------------------------------------------- frames, statistics, JPEG
 
+// ---------------------------------------------------------------- flash writes while the camera streams
+// 29.11, found on the board: every write to flash (a setting, a firmware update) could reset the board with a
+// hardware watchdog and no panic text. The camera's DMA interrupt (DW-GDMA) is IRAM-safe in this core and keeps
+// running while flash is busy, but it calls the CSI driver's callbacks, which live in flash
+// (CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE is off in the prebuilt libraries): a frame arriving during an erase is
+// fatal. An erase (firmware update) always hit one; a short setting write sometimes did. Until the core is rebuilt
+// with that option, the stream is stopped around every flash write.
+// Only the main loop (which uses the frames) stops and starts the stream. Another task asking for a flash write
+// (the network task saving the last host, a firmware update from a reading task) asks the main loop for a "flash
+// window" and waits until the stream is stopped; the loop then waits (feeding its watchdog) until the window closes.
+static TaskHandle_t s_loopTask;
+static int s_loopDepth;                     // nested windows of the main loop itself
+static volatile int s_remoteDepth;          // windows asked by other tasks
+static SemaphoreHandle_t s_remoteLock, s_stopped, s_done;
+
+static bool startStream() {
+  // see camBegin: the start must allocate its DMA context in internal RAM, so the free PSRAM is held meanwhile
+  std::vector<void *> held;
+  for (size_t big; (big = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)) >= 64;) {
+    void *b = heap_caps_malloc(big, MALLOC_CAP_SPIRAM);
+    if (!b) break;
+    held.push_back(b);
+  }
+  bool ok = s_cap.startCapture();
+  for (void *b : held) heap_caps_free(b);
+  if (!ok) {
+    s_ready = false;
+    s_err = "поток кадров не перезапустился после записи во флеш";
+    avclLog("камера: %s", s_err.c_str());
+  }
+  return ok;
+}
+
+static void stopStream() {
+  s_buf = ESPVideoBufferClass();  // the held frame goes back first
+  s_cap.stopCapture();
+}
+
+void camSetLoopTask() {
+  s_loopTask = xTaskGetCurrentTaskHandle();
+  s_remoteLock = xSemaphoreCreateRecursiveMutex();  // the same task may nest (an update that also saves a setting)
+  s_stopped = xSemaphoreCreateBinary();
+  s_done = xSemaphoreCreateBinary();
+}
+
+void camFlashBegin() {
+  if (!s_ready || !s_loopTask) return;  // no stream yet: nothing can interrupt the write
+  if (xTaskGetCurrentTaskHandle() == s_loopTask) {
+    if (s_loopDepth++ == 0) stopStream();
+    return;
+  }
+  xSemaphoreTakeRecursive(s_remoteLock, portMAX_DELAY);  // one remote window at a time
+  if (s_remoteDepth++ > 0) return;  // already open (by this task)
+  // the loop notices within one iteration; a snapshot in progress (focus search) may take ~3 s
+  if (xSemaphoreTake(s_stopped, pdMS_TO_TICKS(8000)) != pdTRUE)
+    avclLog("камера: главный цикл не остановил поток за 8 с — пишу во флеш с риском");
+}
+
+void camFlashEnd() {
+  if (!s_loopTask) return;
+  if (xTaskGetCurrentTaskHandle() == s_loopTask) {
+    if (s_loopDepth > 0 && --s_loopDepth == 0 && s_ready) startStream();
+    return;
+  }
+  if (!s_remoteDepth) return;  // the window was never opened (camera not ready then)
+  if (--s_remoteDepth == 0) xSemaphoreGive(s_done);
+  xSemaphoreGiveRecursive(s_remoteLock);
+}
+
+void camService() {
+  if (!s_remoteDepth || !s_ready) return;
+  stopStream();
+  xSemaphoreGive(s_stopped);
+  while (xSemaphoreTake(s_done, pdMS_TO_TICKS(1000)) != pdTRUE) esp_task_wdt_reset();  // a firmware update: ~1 min
+  startStream();
+}
+
 bool camGrab(uint32_t timeoutMs) {
   if (!s_ready) return false;
+  if (s_loopDepth) return false;  // stopped for a flash write
   (void)timeoutMs;  // captureBuffer() blocks until the next frame (~36 ms at 28 fps)
   s_buf = ESPVideoBufferClass();  // the previous frame goes back to the driver first
   s_buf = s_cap.captureBuffer();
@@ -369,6 +449,7 @@ AfResult camFocusScan() {
   // a real peak becomes the start of the next search, kept across restarts (an empty frame must not)
   if (best >= 1.3f * worst && (s_lastGood < 0 || abs(bestPos - s_lastGood) >= 8)) {
     s_lastGood = bestPos;
+    FlashGuard g;
     s_prefs.putInt("af_last", bestPos);
   }
   avclLog("фокус: линза %d, резкость %.1f, поиск %s, %d точек, %d мс", r.pos, r.sharp, r.kind, r.points, r.ms);
@@ -417,6 +498,7 @@ bool camSetControl(const String &name, const String &value, String &msg) {
   else if (name == "rotate180") {
     s_rot180 = value == "1" || value == "true" || value == "on";
     ok = applyRotation();
+    FlashGuard g;
     s_prefs.putBool("rot180", s_rot180);
   }
   else { msg = "нет такого параметра " + name; return false; }

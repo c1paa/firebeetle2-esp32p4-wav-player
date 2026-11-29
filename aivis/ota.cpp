@@ -1,6 +1,7 @@
 #include "ota.h"
 
 #include "avcl.h"
+#include "camera.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
@@ -31,9 +32,15 @@ static void event(const char *stage, bool ok, const String &msg, int pct = -1) {
   avclSendJson(AVCL_EVENT, j + "}");
 }
 
+static bool s_camStopped;  // the camera stream is stopped for the whole update (camera.h, FlashGuard)
+
 static void stop(const char *why) {
   if (s_active) esp_ota_abort(s_h);
   s_active = false;
+  if (s_camStopped) {
+    s_camStopped = false;
+    camFlashEnd();
+  }
   if (why) {
     avclLog("обновление: отказ — %s", why);
     event("refused", false, why);
@@ -88,6 +95,10 @@ static void doBegin(const String &args) {
   if (!s_part) return stop("нет второго раздела программы (нужна таблица partitions_aivis.csv, прошить по USB)");
   if (sp < 0 || !hex32(args.substring(sp + 1), s_want)) return stop("формат: ota begin <размер> <sha256>");
   if (size < 0x10000 || (uint32_t)size > s_part->size) return stop("размер образа не подходит к разделу");
+  if (!s_camStopped) {  // a camera frame during a flash erase resets the board (camera.cpp, 29.11)
+    camFlashBegin();
+    s_camStopped = true;
+  }
   esp_err_t e = esp_ota_begin(s_part, OTA_WITH_SEQUENTIAL_WRITES, &s_h);  // erased piece by piece, not 3 MB at once
   if (e != ESP_OK) return stop(esp_err_to_name(e));
   s_sha.begin();
@@ -173,6 +184,7 @@ String otaStateJson() {
 void otaHostSeen() {
   if (!s_trial || s_confirmed) return;
   s_confirmed = true;
+  FlashGuard g;  // the confirmation is a flash write too
   esp_ota_mark_app_valid_cancel_rollback();
   avclLog("обновление: компьютер ответил — новая прошивка оставлена");
 }

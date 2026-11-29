@@ -48,3 +48,15 @@ String camControlsJson();         // "controls" array for INFO
 String camStateJson();            // current values for STATE
 int camJpegQuality();             // control jpeg_q: quality of snapshots
 bool camSetControl(const String &name, const String &value, String &msg);
+
+// Around every flash write (settings, firmware update): the camera stream is stopped and started again - a frame
+// interrupt during a flash erase resets the board in this core (camera.cpp, 29.11). Only the main loop touches the
+// stream: other tasks wait for it (camService() in loop()). Nested calls from the main loop are fine.
+void camSetLoopTask();  // in setup(): the task that owns the frames
+void camService();      // in loop(): open a flash window another task asked for
+void camFlashBegin();
+void camFlashEnd();
+struct FlashGuard {
+  FlashGuard() { camFlashBegin(); }
+  ~FlashGuard() { camFlashEnd(); }
+};

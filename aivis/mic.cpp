@@ -3,6 +3,7 @@
 #include <Preferences.h>
 
 #include "avcl.h"
+#include "camera.h"
 #include "driver/i2s_pdm.h"
 #include "driver/i2s_std.h"
 
@@ -24,9 +25,9 @@ static TaskHandle_t s_task;
 
 static bool openChannel() {
   if (s_rx) return true;
-  // I2S0 plays the speaker (std TX); the microphone takes I2S1
-  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-  if (i2s_new_channel(&cc, nullptr, &s_rx) != ESP_OK) return s_err = "I2S1 занят", false;
+  // PDM receive exists only on I2S0 on the P4 (the speaker moved to I2S1 for it); the I2S microphone takes I2S2
+  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(s_src == "pdm" ? I2S_NUM_0 : I2S_NUM_2, I2S_ROLE_MASTER);
+  if (i2s_new_channel(&cc, nullptr, &s_rx) != ESP_OK) return s_err = "контроллер I2S занят", false;
   esp_err_t e;
   if (s_src == "pdm") {
     i2s_pdm_rx_config_t pc = {};
@@ -138,6 +139,7 @@ bool micCommand(const String &args, uint8_t ch, String &msg) {
     s_on = false;
     delay(300);  // the task closes the old channel
     s_src = args;
+    FlashGuard g;  // camera.h: no camera frame during a flash write
     p.begin("aivis", false);
     p.putString("mic_src", s_src);
     p.end();
@@ -146,6 +148,7 @@ bool micCommand(const String &args, uint8_t ch, String &msg) {
     msg = "источник микрофона: " + s_src + (s_src == "pdm" ? " (встроенный, GPIO12/9)" : " (ICS-43434, GPIO28/29/30)");
   } else if (args.startsWith("gain ")) {
     s_gain = constrain(args.substring(5).toInt(), 0, 8);
+    FlashGuard g;  // camera.h: no camera frame during a flash write
     p.begin("aivis", false);
     p.putInt("mic_gain", s_gain);
     p.end();
