@@ -35,6 +35,7 @@ extern "C" {
 #include "esp_video_init.h"
 #include "esp_video_isp_ioctl.h"
 #include "imx708.h"
+#include "imx708_view.h"
 typedef struct esp_video_csi_device_config {
   bool dont_init_ldo;
 } esp_video_csi_device_config_t;  // private_include/esp_video_device_internal.h (esp_video 2.6.0)
@@ -63,6 +64,10 @@ static int s_expUs = 10000, s_focus = 512, s_lastGood = -1;
 static float s_gain = 1.0f;
 static AfResult s_af = {-1, 0, 0, 0, "none"};
 static Preferences s_prefs;
+static esp_sccb_io_handle_t s_sccb;   // the sensor's registers (imx708_view.h)
+static uint16_t s_moduleId;           // register 0x0000: bit 0x02 = Wide lens, 0x80 = no IR filter
+static int s_view = IMX708_VIEW_FULL; // never saved: after a reset the camera always starts with the whole field
+static const char *const VIEW_NAMES[IMX708_VIEWS] = {"full", "crop", "crop_fast"};
 static void applyWb();  // white balance and black level (below); again after every stream restart
 
 bool camReady() { return s_ready; }
@@ -92,6 +97,7 @@ static bool ctlQuery(uint32_t id, struct v4l2_query_ext_ctrl &q) {
 // The IMX708 driver takes exposure in sensor lines (V4L2_CID_EXPOSURE, 4..2624 step 2, 28.11); one line lasts
 // frame period / frame length, measured at start (s_lineUs).
 static float s_lineUs = 13.3f;
+static float s_lineUsFull = 13.3f;  // the same in the view "full"
 
 bool camSetExposureUs(int us) {
   struct v4l2_query_ext_ctrl q;
@@ -210,6 +216,69 @@ static bool startStream() {
 static void stopStream() {
   s_buf = ESPVideoBufferClass();  // the held frame goes back first
   s_cap.stopCapture();
+}
+
+// ---------------------------------------------------------------- views: the whole field / the middle 1:1
+
+bool camWide() { return s_moduleId & 0x02; }
+const char *camView() { return VIEW_NAMES[s_view]; }
+static const char *afKey() { return camWide() ? "af_last_w" : "af_last"; }  // the two lenses focus at other positions
+
+static bool writeView(int v) {
+  for (size_t i = 0; i < IMX708_VIEW_REGS; i++)
+    if (esp_sccb_transmit_reg_a16v8(s_sccb, imx708_view_regs[i].reg, imx708_view_regs[i].val[v]) != ESP_OK) {
+      avclLog("камера: вид %s, регистр 0x%04x не записался", VIEW_NAMES[v], imx708_view_regs[i].reg);
+      return false;
+    }
+  return imx708_set_frame_length(imx708_view_frame_lines[v]) == ESP_OK;
+}
+
+// Only from the main loop, like every stop and start of the stream. The exposure time and gain carry over; what a view
+// needs differently (binning averages four pixels, the crop does not) the auto exposure finds in a step or two.
+bool camSetView(const String &name, String &msg) {
+  int v = -1;
+  for (int i = 0; i < IMX708_VIEWS; i++)
+    if (name == VIEW_NAMES[i]) v = i;
+  if (v < 0) {
+    msg = "нет такого вида: " + name + " (full, crop, crop_fast)";
+    return false;
+  }
+  if (!s_ready || !s_sccb) {
+    msg = "камера не готова";
+    return false;
+  }
+  if (v == s_view) {
+    msg = String("вид уже ") + name;
+    return true;
+  }
+  uint32_t t0 = millis();
+  int expUs = s_expUs;
+  float gain = s_gain;
+  stopStream();
+  delay(s_view == IMX708_VIEW_CROP ? 80 : 45);  // the sensor finishes the frame it is reading before it stands by
+  bool ok = writeView(v);
+  if (!ok) writeView(v = s_view);  // back to what worked
+  s_view = v;
+  s_lineUs = s_lineUsFull * imx708_view_line_ratio[v];
+  if (!startStream()) {
+    msg = "поток кадров не запустился после смены вида";
+    return false;
+  }
+  camSetExposureUs(expUs);
+  camSetGain(gain);
+  camDrop(2);  // the first frames still have the old exposure
+  uint32_t ms = millis() - t0;
+  static bool measured[IMX708_VIEWS];
+  if (!measured[v]) {  // once per view: does the sensor really run at the rate the table promises?
+    measured[v] = true;
+    uint32_t t = micros();
+    camDrop(4);
+    avclLog("камера: вид %s, кадр %.1f мс (по расчёту %.1f), строка %.2f мкс", VIEW_NAMES[v],
+            (micros() - t) / 4000.0f, imx708_view_frame_lines[v] * s_lineUs / 1000.0f, s_lineUs);
+  }
+  msg = String("вид ") + VIEW_NAMES[v] + ", " + ms + " мс";
+  if (!ok) msg = String("вид ") + name + " не включился, остался " + VIEW_NAMES[v];
+  return ok;
 }
 
 void camSetLoopTask() {
@@ -566,7 +635,7 @@ AfResult camFocusScan() {
   if (best >= 1.3f * worst && (s_lastGood < 0 || abs(bestPos - s_lastGood) >= 8)) {
     s_lastGood = bestPos;
     FlashGuard g;
-    s_prefs.putInt("af_last", bestPos);
+    s_prefs.putInt(afKey(), bestPos);
   }
   avclLog("фокус: линза %d, резкость %.1f, поиск %s, %d точек, %d мс", r.pos, r.sharp, r.kind, r.points, r.ms);
   return r;
@@ -583,6 +652,9 @@ void camSkipFocus(const char *why) {
 
 String camControlsJson() {
   return String("[") +
+         "{\"name\":\"view\",\"group\":\"Вид\",\"label\":\"full — весь кадр; crop — центр 1:1, мельче и ближе; "
+         "crop_fast — то же вдвое чаще (опыт)\",\"type\":\"enum\",\"options\":[\"full\",\"crop\",\"crop_fast\"],"
+         "\"value\":\"" + camView() + "\"}," +
          "{\"name\":\"exposure_us\",\"group\":\"Экспозиция\",\"label\":\"Выдержка, мкс (по бумаге в центре, если ae=auto)\","
          "\"type\":\"int\",\"min\":100,\"max\":33000,\"step\":100,\"value\":" + s_expUs + "}," +
          "{\"name\":\"gain\",\"group\":\"Экспозиция\",\"label\":\"Усиление\",\"type\":\"float\",\"min\":1,\"max\":16,"
@@ -606,7 +678,7 @@ String camControlsJson() {
 }
 
 String camStateJson() {
-  return String("{\"exposure_us\":") + s_expUs + ",\"gain\":" + String(s_gain, 2) + ",\"focus\":" + s_focus +
+  return String("{\"view\":\"") + camView() + "\",\"exposure_us\":" + s_expUs + ",\"gain\":" + String(s_gain, 2) + ",\"focus\":" + s_focus +
          ",\"jpeg_q\":" + s_jpegQ + ",\"rgb_swap\":" + (s_swap ? "true" : "false") + ",\"rotate180\":" + (s_rot180 ? "true" : "false") +
          ",\"awb\":" + (s_awb ? "true" : "false") + ",\"wb_r\":" + String(s_wbR, 2) + ",\"wb_b\":" + String(s_wbB, 2) +
          ",\"blc\":" + s_blc + "}";
@@ -616,6 +688,7 @@ int camJpegQuality() { return s_jpegQ; }
 
 bool camSetControl(const String &name, const String &value, String &msg) {
   bool ok = false;
+  if (name == "view") return camSetView(value, msg);
   if (name == "exposure_us") ok = camSetExposureUs(value.toInt());
   else if (name == "gain") ok = camSetGain(value.toFloat());
   else if (name == "focus") ok = camSetFocus(value.toInt());
@@ -644,15 +717,16 @@ String camSensorJson() {
   if (!s_ready && s_err == "не запускалась") return "{\"name\":\"запускается…\"}";
   if (!s_ready) return String("{\"name\":\"ошибка\",\"error\":\"") + jsonEscape(s_err) + "\"}";
   return String("{\"name\":\"IMX708\",\"pid\":\"0x0708\",\"iface\":\"MIPI-CSI 2 lane\",\"capture\":[") + camWidth() + "," +
-         camHeight() + "],\"lens\":\"Camera Module 3\",\"hfov_deg\":56.8,\"focus_motor\":" + (s_vcm ? "true" : "false") +
-         "}";
+         camHeight() + "],\"module_id\":\"0x" + String(s_moduleId, HEX) + "\",\"lens\":\"Camera Module 3" +
+         (camWide() ? " Wide" : "") + "\",\"view\":\"" + camView() + "\",\"hfov_deg\":" +
+         String(imx708_view_hfov[camWide()][s_view != IMX708_VIEW_FULL], 1) + ",\"focus_motor\":" +
+         (s_vcm ? "true" : "false") + "}";
 }
 
 // ---------------------------------------------------------------- start
 
 bool camBegin() {
   s_prefs.begin("aivis", false);
-  s_lastGood = s_prefs.getInt("af_last", -1);
   s_rot180 = s_prefs.getBool("rot180", false);
   i2c_master_bus_config_t bc = {};
   bc.i2c_port = I2C_NUM_0;
@@ -719,6 +793,16 @@ bool camBegin() {
     s_err = "IMX708 не ответил на 0x1A: проверь шлейф в J1 «CSI» и его сторону";
     return false;
   }
+  s_sccb = io;
+  {  // which module: the standard lens or the Wide one
+    uint8_t hi = 0, lo = 0;
+    if (esp_sccb_transmit_receive_reg_a16v8(io, 0x0000, &hi) == ESP_OK &&
+        esp_sccb_transmit_receive_reg_a16v8(io, 0x0001, &lo) == ESP_OK)
+      s_moduleId = (uint16_t)(hi << 8 | lo);
+    avclLog("камера: модуль 0x%04x — Camera Module 3%s%s", s_moduleId, camWide() ? " Wide" : "",
+            (s_moduleId & 0x80) ? " NoIR" : "");
+    s_lastGood = s_prefs.getInt(afKey(), -1);
+  }
   esp_err_t e = esp_cam_sensor_set_format(sensor, nullptr);  // the driver's default mode (1920x1080 RAW10)
   if (e != ESP_OK) avclLog("камера: формат по умолчанию не задался: %s", esp_err_to_name(e));
   // 3. the CSI video device on top of it (/dev/video0)
@@ -775,7 +859,7 @@ bool camBegin() {
     }
     float periodUs = (micros() - t) / 5.0f;
     if (imx708_get_frame_length(&fl, &flMin, &flMax) == ESP_OK && fl > 0 && periodUs > 1000) {
-      s_lineUs = periodUs / (float)fl;
+      s_lineUs = s_lineUsFull = periodUs / (float)fl;
     }
     avclLog("камера: кадр %.1f мс (%.1f к/с), длина кадра %lu строк, строка %.2f мкс", periodUs / 1000, 1e6f / periodUs,
             (unsigned long)fl, s_lineUs);

@@ -33,6 +33,12 @@ int camFocus();
 bool camAutoExposureStep();       // one step towards paper white in the centre; true when settled (or at its limit)
 bool camExposureMaxed();          // the last step wanted more light than the sensor can give (too dark)
 
+// Views: "full" = the whole field (binned 2x2), "crop" = the middle of the sensor pixel for pixel, "crop_fast" = the
+// same at twice the rate, experimental (imx708_view.h). Stops and starts the stream: main loop only.
+bool camSetView(const String &name, String &msg);
+const char *camView();
+bool camWide();                   // Camera Module 3 Wide (else the standard lens)
+
 struct AfResult {
   int pos;
   float sharp;

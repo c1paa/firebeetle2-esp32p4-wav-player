@@ -21,7 +21,7 @@
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 
-#define FW_VERSION "aivis-arduino-p4 0.9.5"
+#define FW_VERSION "aivis-arduino-p4 0.9.6"
 static const char *FW = FW_VERSION;
 // A mark the host looks for in an image before sending it over Wi-Fi (capturesys/device/p4ota.py): the player or
 // another sketch has no update support, and flashing it by mistake would cut the glasses off until a USB flash.
@@ -74,7 +74,7 @@ static String infoJson() {
              controls.substring(1);
   // "audio" even without the camera: the host then speaks through the board (28.11 in the ESP-IDF firmware)
   // best_of: "snap N" sends only the sharpest of N frames (the host then waits for one)
-  String feats = camReady() ? "\"snap\",\"burst\",\"best_of\",\"focus_scan\"" : "";
+  String feats = camReady() ? "\"snap\",\"burst\",\"best_of\",\"focus_scan\",\"view\"" : "";
   if (audioReady()) feats += String(feats.length() ? "," : "") + "\"audio\"";
   feats += String(feats.length() ? "," : "") + "\"button\",\"wifi\"";
   if (otaAvailable()) feats += ",\"ota\"";
@@ -95,7 +95,7 @@ static String stateJson() {
 
 static String frameMeta(const char *kind, int n, int q, uint32_t jpegMs) {
   AfResult af = camLastFocus();
-  return String("{\"kind\":\"") + kind + "\",\"fmt\":\"jpeg\",\"w\":" + camWidth() + ",\"h\":" + camHeight() +
+  return String("{\"kind\":\"") + kind + "\",\"fmt\":\"jpeg\",\"view\":\"" + camView() + "\",\"w\":" + camWidth() + ",\"h\":" + camHeight() +
          ",\"n\":" + n + ",\"q\":" + q + ",\"exp_us\":" + camExposureUs() + ",\"gain\":" + String(camGain(), 2) +
          ",\"ae\":\"" + (s_aeAuto ? "zone" : "manual") + "\",\"focus\":" + camFocus() + ",\"af_sharp\":" +
          String(af.sharp, 1) + ",\"af_ms\":" + af.ms + ",\"zone_p90\":" + (int)camZoneP90() +
@@ -272,6 +272,7 @@ static void command(String line, uint8_t ch) {
       ok = camSetControl(name, value, msg);
     }
     avclReply(cmd, ok, msg, id, ch);
+    if (name == "view") avclSendJson(AVCL_INFO, infoJson(), ch);  // the field of view (sensor.hfov_deg) changed
     avclSendJson(AVCL_STATE, stateJson(), ch);
   } else if (cmd == "tone") {
     String err, msg;
